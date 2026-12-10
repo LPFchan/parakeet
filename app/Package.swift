@@ -7,8 +7,8 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/FluidInference/FluidAudio", exact: "0.17.4"),
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
-        // Qwen3-ASR on MLX, for the "--engine qwen" debug build.
-        .package(url: "https://github.com/Blaizzy/mlx-audio-swift", exact: "0.2.0"),
+        // Qwen3-ASR on MLX, with local steering hook for "--engine qwen-steer".
+        .package(path: "../../mlx-audio-swift"),
         .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.33.0"),
         // Its manifest needs swift-tools-version 6.2, so Xcode 26+.
         .package(url: "https://github.com/jaywcjlove/PermissionFlow", exact: "2.11.2"),
@@ -19,6 +19,7 @@ let package = Package(
             dependencies: [
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
+                .product(name: "MLXAudioCore", package: "mlx-audio-swift"),
                 .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "PermissionFlow", package: "PermissionFlow"),

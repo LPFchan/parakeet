@@ -82,7 +82,10 @@ final class Captions {
 @Observable
 final class Translator {
     let output = Captions()
-    var target = UserDefaults.standard.string(forKey: "translateTo").map(Locale.Language.init(identifier:)) {
+    // Single-pass builds translate in the speech model itself: Translation stays off
+    // (without touching the saved choice, which the regular build shares).
+    var target = SinglePass.isActive ? nil
+        : UserDefaults.standard.string(forKey: "translateTo").map(Locale.Language.init(identifier:)) {
         didSet {
             UserDefaults.standard.set(target?.minimalIdentifier, forKey: "translateTo")
             queue.removeAll(); draft = ""; output.clear(); hearingNative = false
@@ -314,7 +317,8 @@ private struct DownloadHost: View {
 /// A floating, draggable caption box that stays above
 /// other windows, including full-screen apps.
 final class CaptionPanel: NSPanel {
-    init(captions: Captions, translator: Translator, onClose: @escaping () -> Void, onCopy: @escaping () -> Void) {
+    init(captions: Captions, translator: Translator, onClose: @escaping () -> Void, onCopy: @escaping () -> Void,
+         onSelectSinglePass: ((String?) -> Void)? = nil) {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = .statusBar
@@ -342,7 +346,9 @@ final class CaptionPanel: NSPanel {
             }
         }
 
-        let host = NSHostingView(rootView: CaptionView(captions: captions, translator: translator, onClose: onClose, onCopy: onCopy))
+        let host = NSHostingView(rootView: CaptionView(captions: captions, translator: translator,
+                                                       onClose: onClose, onCopy: onCopy,
+                                                       onSelectSinglePass: onSelectSinglePass))
         host.sizingOptions = []
         contentView = host
     }
@@ -358,6 +364,7 @@ struct CaptionView: View {
     /// The buttons show only when both are given (not in the welcome window's preview).
     var onClose: (() -> Void)?
     var onCopy: (() -> Void)?
+    var onSelectSinglePass: ((String?) -> Void)?
     @State private var hovering = false
 
     /// Room under the box for a download offer, kept even when there's none so the box never moves.
@@ -388,14 +395,29 @@ struct CaptionView: View {
                             GlyphButton("xmark", help: "Turn Captions Off", action: onClose)
                             GlyphButton("doc.on.doc", help: "Copy Transcript", action: onCopy)
                             Menu {
-                                // By short code: the list has "ko-KR" where the saved choice is "ko".
-                                Picker("Translate To", selection: Binding(
-                                    get: { translator.target?.minimalIdentifier },
-                                    set: { translator.target = $0.map(Locale.Language.init(identifier:)) })) {
-                                    Text("Off").tag(String?.none)
-                                    ForEach(translator.languages, id: \.self) { Text(Translator.name($0)).tag(Optional($0.minimalIdentifier)) }
+                                if SinglePass.isActive, let onSelectSinglePass {
+                                    let codes = QwenEngine.targets.keys.sorted {
+                                        Translator.name(.init(identifier: $0)) < Translator.name(.init(identifier: $1))
+                                    }
+                                    Picker("Translate To", selection: Binding(
+                                        get: { SinglePass.target },
+                                        set: { onSelectSinglePass($0) })) {
+                                        Text("Off").tag(String?.none)
+                                        ForEach(codes, id: \.self) {
+                                            Text(Translator.name(.init(identifier: $0))).tag(Optional($0))
+                                        }
+                                    }
+                                    .pickerStyle(.inline)
+                                } else {
+                                    // By short code: the list has "ko-KR" where the saved choice is "ko".
+                                    Picker("Translate To", selection: Binding(
+                                        get: { translator.target?.minimalIdentifier },
+                                        set: { translator.target = $0.map(Locale.Language.init(identifier:)) })) {
+                                        Text("Off").tag(String?.none)
+                                        ForEach(translator.languages, id: \.self) { Text(Translator.name($0)).tag(Optional($0.minimalIdentifier)) }
+                                    }
+                                    .pickerStyle(.inline)
                                 }
-                                .pickerStyle(.inline)
                             } label: {
                                 Glyph("translate")
                             }

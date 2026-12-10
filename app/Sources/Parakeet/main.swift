@@ -6,20 +6,28 @@ import Translation
 
 /// `Parakeet <command>` talks to the running app over distributed notifications.
 enum Control {
-    static let command = Notification.Name("plus.lost.parakeet.command")
-    static let reply = Notification.Name("plus.lost.parakeet.status")
+    private static let domain = Bundle.main.bundleIdentifier ?? "plus.lost.parakeet"
+    static let command = Notification.Name("\(domain).command")
+    static let reply = Notification.Name("\(domain).status")
     static let usage = "usage: Parakeet status | captions on|off"
 }
 
 /// Which speech model to run: the default Nemotron streaming ASR, or
 /// Parakeet Ultra (--engine ultra) or Qwen3-ASR (--engine qwen) for
-/// side-by-side debugging.
+/// side-by-side debugging. --engine qwen-translate runs our fine-tuned
+/// Qwen3-ASR (LoRA v013), and --engine qwen-steer runs base Qwen3-ASR with
+/// activation steering vectors.
 enum EngineKind: String {
     case nemotron, ultra, qwen
+    case qwenTranslate = "qwen-translate"
+    case qwenSteer = "qwen-steer"
+
+    static let bundled = (Bundle.main.object(forInfoDictionaryKey: "ParakeetDefaultEngine") as? String)
+        .flatMap(EngineKind.init(rawValue:))
 
     static let current: EngineKind = {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard args.count >= 2, args[0] == "--engine" else { return .nemotron }
+        guard args.count >= 2, args[0] == "--engine" else { return bundled ?? .nemotron }
         return EngineKind(rawValue: args[1]) ?? .nemotron
     }()
 
@@ -28,6 +36,10 @@ enum EngineKind: String {
         case .nemotron: return "Nemotron 3.5"
         case .ultra: return "Parakeet Ultra"
         case .qwen: return "Qwen3-ASR 1.7B"
+        case .qwenTranslate:
+            let size = QwenEngine.translateModel.lastPathComponent.contains("0.6B") ? "0.6B" : "1.7B"
+            return "Qwen3-ASR \(size) single-pass v014"
+        case .qwenSteer: return "Qwen3-ASR 1.7B steer-only"
         }
     }
 
@@ -36,6 +48,37 @@ enum EngineKind: String {
         case .nemotron: return NemotronEngine(rehearseFirstLaunch: rehearseFirstLaunch, onEvent: onEvent)
         case .ultra: return UltraEngine(rehearseFirstLaunch: rehearseFirstLaunch, onEvent: onEvent)
         case .qwen: return QwenEngine(rehearseFirstLaunch: rehearseFirstLaunch, onEvent: onEvent)
+        case .qwenTranslate:
+            return QwenEngine(rehearseFirstLaunch: rehearseFirstLaunch, mode: .translateLoRA,
+                              targetCode: SinglePass.target, onEvent: onEvent)
+        case .qwenSteer:
+            return QwenEngine(rehearseFirstLaunch: rehearseFirstLaunch, mode: .steer,
+                              targetCode: SinglePass.target, onEvent: onEvent)
+        }
+    }
+}
+
+/// The single-pass builds' Translate To choice: a language code from
+/// QwenEngine.targets, or nil for plain captions. Kept apart from the Apple
+/// translator's own setting, which stays off in these builds.
+enum SinglePass {
+    static let isActive = EngineKind.current == .qwenTranslate || EngineKind.current == .qwenSteer
+    static let isPreview = EngineKind.bundled == .qwenTranslate || EngineKind.bundled == .qwenSteer
+
+    static var target: String? {
+        get {
+            if let env = ProcessInfo.processInfo.environment["PARAKEET_TRANSLATE_TO"] {
+                return env.isEmpty ? nil : env
+            }
+            if UserDefaults.standard.object(forKey: "singlePassTo") == nil && EngineKind.bundled == .qwenSteer {
+                return "ko"
+            }
+            let saved = UserDefaults.standard.string(forKey: "singlePassTo")
+            return saved?.isEmpty == true ? nil : saved
+        }
+        set {
+            // Store "" for explicit Off so first-launch default ("ko") doesn't snap back.
+            UserDefaults.standard.set(newValue ?? "", forKey: "singlePassTo")
         }
     }
 }
@@ -45,7 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let translator = Translator()
     private lazy var panel = CaptionPanel(captions: captions, translator: translator,
                                           onClose: { [weak self] in self?.stopListening() },
-                                          onCopy: { [weak self] in self?.copyTranscript() })
+                                          onCopy: { [weak self] in self?.copyTranscript() },
+                                          onSelectSinglePass: { [weak self] code in self?.setSinglePassTarget(code) })
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let tap = SystemAudioTap()
     // Into the captions' language, else the user's own if Translation knows it, else English.
@@ -78,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         signal(SIGPIPE, SIG_IGN)
         // Sparkle's own schedule checks at most daily and skips the first launch;
         // also check on every launch, right after the updater starts (as Sparkle advises).
-        if updater.updater.automaticallyChecksForUpdates { updater.updater.checkForUpdatesInBackground() }
+        if !SinglePass.isPreview, updater.updater.automaticallyChecksForUpdates { updater.updater.checkForUpdatesInBackground() }
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -87,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rehearse = CommandLine.arguments.contains("--rehearse-first-launch")
         if rehearse || !UserDefaults.standard.bool(forKey: "onboarded") { showOnboarding() }
         startEngine()
-        _ = snap
+        if !SinglePass.isPreview { _ = snap }
         SystemAudioTap.onOutputDeviceChange { [weak self] in self?.restartTap() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [captions, translator] _ in
             if captions.partial.isEmpty { translator.settle(after: 2) }  // nobody mid-sentence
@@ -108,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showOnboarding() {
         let onboarding = Onboarding()
+        if SinglePass.isPreview { onboarding.openAtLogin = false }
         let window = OnboardingWindow(onboarding)
         onboarding.onFinish = { [weak self] in self?.finishOnboarding() }
         onboarding.onRetry = { [weak self] in self?.startEngine() }
@@ -155,20 +200,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let copy = menu.addItem(withTitle: String(localized: "Copy Transcript"), action: #selector(copyTranscript), keyEquivalent: "")
         copy.isEnabled = !captions.transcript.isEmpty
         let translate = NSMenu()
-        for language in [nil] + translator.languages.map(Optional.some) {
+        if SinglePass.isActive {
+            // The model's own languages; it writes them itself, no Translation framework.
+            let codes = QwenEngine.targets.keys.sorted { Translator.name(.init(identifier: $0)) < Translator.name(.init(identifier: $1)) }
+            for code in [nil] + codes.map(Optional.some) {
+                let item = translate.addItem(withTitle: code.map { Translator.name(.init(identifier: $0)) } ?? String(localized: "Off"),
+                                             action: #selector(translateTo(_:)), keyEquivalent: "")
+                item.representedObject = code
+                item.state = code == SinglePass.target ? .on : .off
+            }
+        }
+        for language in [nil] + translator.languages.map(Optional.some) where !SinglePass.isActive {
             let item = translate.addItem(withTitle: language.map(Translator.name) ?? String(localized: "Off"), action: #selector(translateTo(_:)), keyEquivalent: "")
             item.representedObject = language?.minimalIdentifier
             item.state = language?.minimalIdentifier == translator.target?.minimalIdentifier ? .on : .off
         }
         menu.setSubmenu(translate, for: menu.addItem(withTitle: String(localized: "Translate To"), action: nil, keyEquivalent: ""))
-        let screen = menu.addItem(withTitle: String(localized: "Translate Screen"), action: #selector(SnapTranslate.start), keyEquivalent: "1")
-        screen.keyEquivalentModifierMask = [.command, .shift]
-        screen.target = snap
-        menu.addItem(.separator())
-        let login = menu.addItem(withTitle: String(localized: "Open at Login"), action: #selector(toggleOpenAtLogin), keyEquivalent: "")
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        let update = menu.addItem(withTitle: String(localized: "Check for Updates…"), action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
-        update.target = updater
+        if !SinglePass.isPreview {
+            let screen = menu.addItem(withTitle: String(localized: "Translate Screen"), action: #selector(SnapTranslate.start), keyEquivalent: "1")
+            screen.keyEquivalentModifierMask = [.command, .shift]
+            screen.target = snap
+            menu.addItem(.separator())
+            let login = menu.addItem(withTitle: String(localized: "Open at Login"), action: #selector(toggleOpenAtLogin), keyEquivalent: "")
+            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            let update = menu.addItem(withTitle: String(localized: "Check for Updates…"), action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+            update.target = updater
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: String(localized: "Quit Parakeet"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
@@ -253,7 +310,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
 
+    private func setSinglePassTarget(_ code: String?) {
+        SinglePass.target = code
+        (engine as? QwenEngine)?.targetCode = code
+        captions.clear()
+    }
+
     @objc private func translateTo(_ item: NSMenuItem) {
+        if SinglePass.isActive {
+            setSinglePassTarget(item.representedObject as? String)
+            return
+        }
         translator.target = (item.representedObject as? String).map(Locale.Language.init(identifier:))
     }
 
@@ -276,7 +343,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateIcon() {
         let name = listening ? "captions.bubble.fill" : "captions.bubble"
-        statusItem.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "Parakeet")
+        let title: String
+        switch EngineKind.bundled {
+        case .qwenSteer: title = "Parakeet Steer-Only"
+        case .qwenTranslate: title = "Parakeet Single-Pass"
+        default: title = "Parakeet"
+        }
+        statusItem.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: title)
+        statusItem.button?.toolTip = title
     }
 }
 

@@ -45,7 +45,11 @@ cp "$checkouts/FluidAudio/ThirdPartyLicenses/"* "$licenses/"
 cp "$checkouts/Sparkle/LICENSE" "$licenses/Sparkle.txt"
 cp "$checkouts/PermissionFlow/LICENSE" "$licenses/PermissionFlow.txt"
 for package in mlx-audio-swift mlx-swift swift-transformers swift-huggingface swift-jinja swift-crypto swift-asn1 swift-collections swift-numerics EventSource yyjson zstd; do
-    cp "$(ls "$checkouts/$package"/LICENSE* | head -1)" "$licenses/$package.txt"
+    if [ -d "$checkouts/$package" ]; then
+        cp "$(ls "$checkouts/$package"/LICENSE* | head -1)" "$licenses/$package.txt"
+    elif [ -d "$root/../$package" ]; then
+        cp "$(ls "$root/../$package"/LICENSE* | head -1)" "$licenses/$package.txt"
+    fi
 done
 # Translations: String Catalogs → <lang>.lproj/*.strings. English is the source,
 # but still needs its own folder so macOS counts it as a supported language.
