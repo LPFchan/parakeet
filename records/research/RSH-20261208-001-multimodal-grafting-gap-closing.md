@@ -356,6 +356,18 @@ Trained **all `752.39M` LM parameters** of `Qwen3.5-0.8B` (`498.11M` decoder at 
 | *Ref:* `Qwen3-0.6B` (`a-v4-cot`, pure CE) | `15.86M` | **`37.4`** | **`28.9`** | **`30.1`** | **`32.0`** | **`54.9`** | `48.0` | `51.2` | **`25.8`** | **`23.7`** |
 | *Ref:* `v014-0.6b` (**raw audio**, pure CE) | `15.86M` | `35.3` | **`27.9`** | **`28.6`** | `29.5` | **`53.8`** | `45.5` | `49.2` | `21.6` | **`20.4`** |
 
-**Verdict:** Unfreezing all `752.4M` LM weights (+ `248k` tied `lm_head`) gained only `+0.2` peak (`35.9 → 36.1`, `en→ko 22.3 → 23.5`, still `-4.4` behind `v014-0.6b` raw audio). This rules out shrunk thinking params, length-driven GDN state overflow, and LoRA/frozen-`lm_head` underfitting. The `~36` non-English output cap is baked into `Qwen3.5-0.8B`'s pretrained weights/architecture. Next check: `Qwen3.5-9B → Qwen3.5-0.8B` exact-vocab (`248,320`) logit KL once `intangerine` frees `grimoire` RAM/GPUs.
+### 4. Exact-Vocab `Qwen3.5-9B` Logit KL Oracle (`q35-text-9bkd`, Rules Out CE Label Noise)
+Warm-started from `q35-text-oracle/step-003000/lora.pt` (`21.65M` LoRA params) and distilled with `Qwen/Qwen3.5-9B` (4-bit NF4, bit-for-bit identical `248,320` vocab, `T=2.0`, `70% KL + 30% CE` on `75%` translation buckets + pure CE on `25%` copy anchor, `lr=1e-4`, `1,500` steps on GPU 0; script `grimoire:~/steer-all/vision/text35_9bkd.py`, outputs `runs/q35-text-9bkd/`):
+
+| Checkpoint (`24`-pair FLEURS dev) | `mean24` | `en→ko` | `en→ja` | `en→zh` | `en→de` | `ko→en` | `zh→en` | `ja→ko` | `zh→ko` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `q35-text-oracle` (CE baseline) | `35.9` | `22.3` | `24.1` | `29.0` | `50.0` | `48.9` | `52.1` | `21.2` | `19.2` |
+| `q35-text-9bkd` (`step500`) | `36.5` | **`24.3`** | `22.7` | `28.8` | `48.9` | `50.4` | `51.9` | `22.0` | `20.5` |
+| `q35-text-9bkd` (`step1000`) | `36.4` | `21.9` | **`24.6`** | `29.4` | `49.6` | `49.8` | `53.0` | `21.7` | `20.3` |
+| **`q35-text-9bkd` (`step1500`, final)** | **`36.7`** | `23.6` | `24.0` | **`29.5`** | **`50.1`** | **`51.0`** | **`53.5`** | **`22.3`** | **`20.7`** |
+| *Ref:* `Qwen3-0.6B` (`a-v4-cot`, pure CE) | **`37.4`** | **`28.9`** | **`30.1`** | **`32.0`** | **`54.9`** | `48.0` | `51.2` | **`25.8`** | **`23.7`** |
+
+**Final Audit Verdict:** All four levers are now tested and closed. Neither shrunk thinking params (`498M > 440M`), nor length-driven GDN state overflow (flat `-1.5` across short/med/long), nor LoRA/frozen-`lm_head` (`36.1` full-FT), nor hard CE label noise (`36.7` with exact-vocab `Qwen3.5-9B` logit KL) unlocks `Qwen3.5-0.8B` on non-English output (`en→ko 23.6`, `en→ja 24.0` stay `4-6` chrF below `Qwen3-0.6B` pure CE, while `9B` KL gains went mostly into `*→en`: `ko→en 51.0`, `zh→en 53.5`, `fr→en 60.7`, `de→en 60.4`). This definitively closes `Qwen3.5-0.8B` as a Direction B host.
+
 
 
