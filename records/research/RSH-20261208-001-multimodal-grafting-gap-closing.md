@@ -322,3 +322,40 @@ Tested 2× crop upscaling (`min_height ≥ 64px`), `A-2x-copy` (OCR vs `Qwen3-VL
 | `a-v3` (single-pass, `7→6`) | 0.6B + 0.8B eyes | 32.7 | 26.8 | 31.1 | 28.7 | 16.3 | 22.3 | 85.4 |
 | `Qwen3.5-0.8B` (native crop 2×) | 0.8B native VLM | 27.4 | 28.0 | 35.6 | 25.3 | 25.4 | 20.7 | — |
 
+## Qwen3.5-0.8B Ceiling Audit: Parameter Breakdown, Length/Reordering Split & Full-FT Oracle (`2026-12-11`)
+
+Follow-up tests checking why `Qwen3.5-0.8B` capped at `35.9` (`en→ko 22.3`) in `q35-text-oracle` — specifically testing three rival hypotheses: (1) shrunk "thinking" decoder params, (2) GatedDeltaNet (GDN) length/reordering degradation, and (3) LoRA / frozen `248k` `lm_head` underfitting.
+
+### 1. Exact Safetensors Parameter Breakdown (Falsifies "Shrunk Thinking Params")
+Computed directly from cached `.safetensors` on `grimoire` (excluding unused `20.45M` MTP head in `Qwen3.5-0.8B`):
+
+| Component | `Qwen3-ASR-0.6B` (`Qwen3-0.6B` LM) | `Qwen3.5-0.8B` (VLM) | Delta |
+|---|---:|---:|---:|
+| Total weights | `782.43M` | `873.44M` | `+91.01M` |
+| Token embeddings (tied) | `155.58M` (`152k` vocab) | `254.28M` (`248k` vocab) | `+98.70M` |
+| Audio / Vision tower | `184.65M` (audio) | `100.59M` (vision) | `-84.06M` |
+| Unused MTP head | `0` | `20.45M` | `+20.45M` |
+| LM MLP / FFN | **`264.24M`** (`28 × 3072`) | **`264.24M`** (`24 × 3584`) | `0.00M` (identical) |
+| LM Attention / Mixing | `176.17M` (`28` full attn) | `233.82M` (`18` GDN `189.78M` + `6` full `44.04M`) | `+57.65M` |
+| **Pure LM decoder ("thinking")** | **`440.47M`** | **`498.11M`** | **`+57.64M` (+13.1%)** |
+
+### 2. Sentence-Length & Reordering Split (Falsifies Length-Driven GDN State Overflow)
+Stratified all `40` aligned FLEURS dev sentences (`dev_texts.json`) into tertiles (`Short` 8–15 words, `Med` 15–18 words, `Long` 19–29 words) comparing `q35-text-oracle` (`Qwen3.5-0.8B` gold text) vs `a-v4-cot` (`Qwen3-0.6B` pure CE):
+- **All 24 pairs mean (`Q35 − Q3`):** `Short: -1.51` (`36.79` vs `38.30`) · `Med: -1.66` (`35.16` vs `36.82`) · `Long: -1.50` (`35.82` vs `37.33`) — **completely flat across sentence lengths**.
+- **Asymmetry by target direction:** `Q35` ties/beats `Q3` going *into* English (`ko→en +0.9`, `ja→en +0.8`, `zh→en +0.9`), and suffers its **worst loss (`-10.22` chrF)** on the **shortest** 8–15 word `en→ko/ja` sentences (`three centuries` → `세 세cent`, `Orthodox Christian` → `오스트로텍시안교`).
+
+### 3. Full Fine-Tune Text Oracle (`q35-text-fullft-v2`, Rules Out LoRA / Frozen `lm_head`)
+Trained **all `752.39M` LM parameters** of `Qwen3.5-0.8B` (`498.11M` decoder at `lr=1e-5` + `254.28M` tied `embed_tokens`/`lm_head` at `lr=3e-6`, `fp32` master weights + `AdamW8bit`, cosine decay, `1,500` steps on the exact `v014+xl` gold-text mix; script `grimoire:~/steer-all/vision/text35_fullft.py`, outputs `runs/q35-text-fullft-v2/`). *(An initial `lr=3e-5` attempt suffered catastrophic forgetting at `step500 = 27.0` and was discarded.)*
+
+| Gold-text oracle (24-pair FLEURS dev) | Trainable | `mean24` | `en→ko` | `en→ja` | `en→zh` | `en→de` | `ko→en` | `zh→en` | `ja→ko` | `zh→ko` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Qwen3.5-0.8B` LoRA (`q35-text-oracle`, step3000) | `21.65M` | `35.9` | `22.3` | `24.1` | `29.0` | `50.0` | `48.9` | `52.1` | `21.2` | `19.2` |
+| `Qwen3.5-0.8B` Full-FT (`step500`) | `752.39M` | `34.4` | `20.9` | `21.9` | `28.8` | `45.5` | `49.1` | `49.8` | `19.9` | `18.0` |
+| **`Qwen3.5-0.8B` Full-FT (`step1000`, peak)** | **`752.39M`** | **`36.1`** | **`23.5`** | `23.7` | **`31.0`** | `47.9` | **`50.1`** | **`52.5`** | **`22.8`** | **`19.6`** |
+| `Qwen3.5-0.8B` Full-FT (`step1500`, final) | `752.39M` | `35.8` | `21.6` | **`25.5`** | **`31.0`** | `49.3` | `49.0` | `50.6` | `22.7` | `19.4` |
+| *Ref:* `Qwen3-0.6B` (`a-v4-cot`, pure CE) | `15.86M` | **`37.4`** | **`28.9`** | **`30.1`** | **`32.0`** | **`54.9`** | `48.0` | `51.2` | **`25.8`** | **`23.7`** |
+| *Ref:* `v014-0.6b` (**raw audio**, pure CE) | `15.86M` | `35.3` | **`27.9`** | **`28.6`** | `29.5` | **`53.8`** | `45.5` | `49.2` | `21.6` | **`20.4`** |
+
+**Verdict:** Unfreezing all `752.4M` LM weights (+ `248k` tied `lm_head`) gained only `+0.2` peak (`35.9 → 36.1`, `en→ko 22.3 → 23.5`, still `-4.4` behind `v014-0.6b` raw audio). This rules out shrunk thinking params, length-driven GDN state overflow, and LoRA/frozen-`lm_head` underfitting. The `~36` non-English output cap is baked into `Qwen3.5-0.8B`'s pretrained weights/architecture. Next check: `Qwen3.5-9B → Qwen3.5-0.8B` exact-vocab (`248,320`) logit KL once `intangerine` frees `grimoire` RAM/GPUs.
+
+
