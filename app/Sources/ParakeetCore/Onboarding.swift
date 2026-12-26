@@ -3,26 +3,29 @@ import SwiftUI
 
 /// First-launch wizard: what Parakeet does, the audio permission, the model
 /// download, Screen Recording for ⇧⌘1 (optional), and where to find it afterwards.
+@MainActor
 @Observable
-final class Onboarding {
-    enum Step: Int, CaseIterable { case welcome, permission, model, screen, done }
-    enum ModelState: Equatable { case waiting, downloading(Double), preparing, ready, failed(String) }
+public final class Onboarding {
+    public enum Step: Int, CaseIterable, Sendable { case welcome, permission, model, screen, done }
+    public enum ModelState: Equatable, Sendable { case waiting, downloading(Double), preparing, ready, failed(String) }
 
-    var step = Step.welcome
-    var model = ModelState.waiting
-    var permission = AudioPermission.status
-    var openAtLogin = true
-    var screenAllowed = CGPreflightScreenCaptureAccess()  // kept current by ScreenStep
-    @ObservationIgnored var onFinish: () -> Void = {}
+    public var step = Step.welcome
+    public var model = ModelState.waiting
+    public var permission = AudioPermission.status
+    public var openAtLogin = true
+    public var screenAllowed = CGPreflightScreenCaptureAccess()  // kept current by ScreenStep
+    @ObservationIgnored public var onFinish: () -> Void = {}
     /// Saves what's been set up so far, before macOS may ask to quit and reopen Parakeet.
-    @ObservationIgnored var onScreenRecording: () -> Void = {}
-    @ObservationIgnored var onRetry: () -> Void = {}
+    @ObservationIgnored public var onScreenRecording: () -> Void = {}
+    @ObservationIgnored public var onRetry: () -> Void = {}
+
+    public init() {}
 }
 
-final class OnboardingWindow: NSWindow, NSWindowDelegate {
+public final class OnboardingWindow: NSWindow, NSWindowDelegate {
     private let onboarding: Onboarding
 
-    init(_ onboarding: Onboarding) {
+    public init(_ onboarding: Onboarding) {
         self.onboarding = onboarding
         super.init(contentRect: .zero, styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         titlebarAppearsTransparent = true
@@ -35,7 +38,7 @@ final class OnboardingWindow: NSWindow, NSWindowDelegate {
     }
 
     // Closing it early counts as done: captions start once the model is ready.
-    func windowWillClose(_ notification: Notification) { onboarding.onFinish() }
+    public func windowWillClose(_ notification: Notification) { onboarding.onFinish() }
 }
 
 private let green = Color(red: 0.13, green: 0.60, blue: 0.37)

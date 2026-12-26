@@ -11,17 +11,29 @@ let package = Package(
         .package(url: "https://github.com/jaywcjlove/PermissionFlow", exact: "2.11.2"),
     ],
     targets: [
+        .target(
+            name: "ParakeetCore",
+            dependencies: [
+                .product(name: "FluidAudio", package: "FluidAudio"),
+                .product(name: "PermissionFlow", package: "PermissionFlow"),
+            ],
+            path: "Sources/ParakeetCore"
+        ),
         .executableTarget(
             name: "Parakeet",
             dependencies: [
-                .product(name: "FluidAudio", package: "FluidAudio"),
+                "ParakeetCore",
                 .product(name: "Sparkle", package: "Sparkle"),
-                .product(name: "PermissionFlow", package: "PermissionFlow"),
             ],
             path: "Sources/Parakeet",
             // Sparkle.framework is copied into Contents/Frameworks by scripts/build-app.sh.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
-        )
+        ),
+        .testTarget(
+            name: "ParakeetTests",
+            dependencies: ["ParakeetCore"],
+            path: "Tests/ParakeetTests"
+        ),
     ],
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )

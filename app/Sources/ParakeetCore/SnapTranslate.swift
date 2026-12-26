@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import NaturalLanguage
+import os
 import ScreenCaptureKit
 import SwiftUI
 import Translation
@@ -10,19 +11,26 @@ import VisionKit
 /// ⇧⌘1: the screen shrinks into a picture, every paragraph on it is read and
 /// translated, and hovering one shows it in the language captions translate
 /// into. Reading, translating and drawing all happen on this Mac.
-final class SnapTranslate: NSObject {
-    private let target: () async -> Locale.Language
+@MainActor
+public final class SnapTranslate: NSObject {
+    private let target: @Sendable () async -> Locale.Language
     private var panel: SnapPanel?
     private var busy = false
 
-    init(target: @escaping () async -> Locale.Language) {
+    public init(target: @escaping @Sendable () async -> Locale.Language) {
         self.target = target
         super.init()
         // Carbon's hotkeys need no Input Monitoring permission.
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, _, context in
-            let snap = Unmanaged<SnapTranslate>.fromOpaque(context!).takeUnretainedValue()
-            DispatchQueue.main.async { snap.start() }
+            guard let context else { return noErr }
+            let raw = UInt(bitPattern: context)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let pointer = UnsafeMutableRawPointer(bitPattern: raw) else { return }
+                    Unmanaged<SnapTranslate>.fromOpaque(pointer).takeUnretainedValue().start()
+                }
+            }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         var ref: EventHotKeyRef?
@@ -31,13 +39,16 @@ final class SnapTranslate: NSObject {
     }
 
     /// Opens the picture, or closes it when it's already up.
-    @MainActor @objc func start() {
+    @objc public func start() {
         if let panel { return panel.dismiss() }
-        guard !busy, Self.canCapture() else { return }
+        guard !busy else { return }
         busy = true
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main!
-        Task { @MainActor in
+        Task { @MainActor [self] in
             defer { busy = false }
+            guard await Self.canCapture() else { return }
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main ?? NSScreen.screens.first else {
+                return
+            }
             // Captured before anything is shown: macOS may first ask to allow
             // the capture, and the picture would cover its dialog.
             guard let image = try? await Self.capture(screen) else { return NSSound.beep() }
@@ -45,7 +56,7 @@ final class SnapTranslate: NSObject {
             // What's under the pointer is translated first.
             let mouse = NSEvent.mouseLocation, scale = screen.backingScaleFactor
             job.focus = CGPoint(x: (mouse.x - screen.frame.minX) * scale, y: (screen.frame.maxY - mouse.y) * scale)
-            panel = SnapPanel(screen: screen, job: job) { [weak self] in self?.panel = nil }
+            panel = SnapPanel(screen: screen, job: job) { [weak self = self] in self?.panel = nil }
             job.read()
         }
     }
@@ -54,21 +65,27 @@ final class SnapTranslate: NSObject {
     /// PermissionFlow's panel beside it, to drag Parakeet into.
     /// The running app's own answer never changes, so a grant made since it
     /// started (without reopening it) is checked with a fresh copy.
-    @MainActor static func canCapture() -> Bool {
-        if CGPreflightScreenCaptureAccess() || ScreenRecording.allowed { return true }
+    static func canCapture() async -> Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        let allowed = await Task.detached { ScreenRecording.allowed }.value
+        if allowed { return true }
         ScreenRecording.open()
         return false
     }
 
     /// The screen as it looks under Parakeet's own windows (the caption box included).
     private static func capture(_ screen: NSScreen) async throws -> CGImage {
-        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! CGDirectDisplayID
+        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+            throw CancellationError()
+        }
+        let width = Int(screen.frame.width * screen.backingScaleFactor)
+        let height = Int(screen.frame.height * screen.backingScaleFactor)
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw CancellationError() }
         let ours = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let config = SCStreamConfiguration()
-        config.width = Int(screen.frame.width * screen.backingScaleFactor)
-        config.height = Int(screen.frame.height * screen.backingScaleFactor)
+        config.width = width
+        config.height = height
         config.showsCursor = false
         let filter = SCContentFilter(display: display, excludingApplications: ours, exceptingWindows: [])
         return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
@@ -77,8 +94,9 @@ final class SnapTranslate: NSObject {
 
 /// One snap: the captured screen, its text read into paragraphs, and those
 /// translated into patches that can be laid back over it, one by one.
+@MainActor
 @Observable
-final class SnapJob {
+public final class SnapJob {
     /// A translation session per language in flight; `.translationTask` runs each.
     private(set) var sessions: [Session] = []
     @ObservationIgnored let image: CGImage
@@ -86,15 +104,15 @@ final class SnapJob {
     /// Where the text is, before it's read (pixels): lines, found almost at once.
     @ObservationIgnored var onSketch: ([CGRect]) -> Void = { _ in }
     /// Paragraphs to be translated, by id and box (pixels): the screen's, then any a forced read finds, and again a language's once its download starts.
-    @ObservationIgnored var onFound: ([(id: Int, box: CGRect)]) -> Void = { _ in }
+    @ObservationIgnored public var onFound: ([(id: Int, box: CGRect)]) -> Void = { _ in }
     /// Translations as they come in, paragraph by paragraph.
-    @ObservationIgnored var onReady: ([Patch]) -> Void = { _ in }
+    @ObservationIgnored public var onReady: ([Patch]) -> Void = { _ in }
     /// Languages on screen that aren't downloaded yet; answer with `download`.
-    @ObservationIgnored var onMissing: ([MissingLanguage]) -> Void = { _ in }
+    @ObservationIgnored public var onMissing: ([MissingLanguage]) -> Void = { _ in }
     /// Nothing on the screen needs translating, or nothing could be.
-    @ObservationIgnored var onFail: () -> Void = {}
+    @ObservationIgnored public var onFail: () -> Void = {}
     /// Everything chosen has been translated.
-    @ObservationIgnored var onFinished: () -> Void = {}
+    @ObservationIgnored public var onFinished: () -> Void = {}
     /// Paragraphs that won't be translated after all (their download declined or failed).
     @ObservationIgnored var onDropped: ([Int]) -> Void = { _ in }
     /// Languages offered for download that nothing needs any more: what needed them was read again.
@@ -130,30 +148,31 @@ final class SnapJob {
         let configuration: TranslationSession.Configuration
     }
 
-    init(image: CGImage, scale: CGFloat, target: Locale.Language) {
+    public init(image: CGImage, scale: CGFloat, target: Locale.Language) {
         self.image = image
         self.scale = scale
         self.target = target
     }
 
-    func read() {
+    public func read() {
         let image = image
-        reading = Task.detached { [self] in
-            let sketch = Self.sketch(image)
-            await MainActor.run { onSketch(sketch) }
-            let lines = await Self.lines(in: image)
-            let paragraphs = Paragraph.group(lines)
-            let dominant = Self.language(of: paragraphs.map(\.text).joined(separator: "\n"))
-            let japanese = Self.language(of: paragraphs.map { Self.eastAsian($0.text) }.joined(separator: "\n"))?.languageCode == "ja"
-            let painter = Painter(image)
-            await MainActor.run {
-                self.painter = painter
-                self.dominant = dominant
-                self.japanese = japanese
-                self.lines = lines.map(\.box)
-            }
+        reading = Task { @MainActor [self] in
+            let (lines, paragraphs, dominant, japanese, painter) = await Task.detached {
+                let sketch = Self.sketch(image)
+                await MainActor.run { self.onSketch(sketch) }
+                let lines = await Self.lines(in: image)
+                let paragraphs = Paragraph.group(lines)
+                let dominant = Self.language(of: paragraphs.map(\.text).joined(separator: "\n"))
+                let japanese = Self.language(of: paragraphs.map { Self.eastAsian($0.text) }.joined(separator: "\n"))?.languageCode == "ja"
+                let painter = Painter(image)
+                return (lines, paragraphs, dominant, japanese, painter)
+            }.value
+            self.painter = painter
+            self.dominant = dominant
+            self.japanese = japanese
+            self.lines = lines.map(\.box)
             let found = await take(paragraphs)
-            await MainActor.run { if found == 0 { onFail() } }
+            if found == 0 { onFail() }
         }
     }
 
@@ -198,14 +217,15 @@ final class SnapJob {
         area = area.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
         guard area.width > 4, area.height > 4, let crop = image.cropping(to: area) else { return 0 }
         let known = held.map { paragraphs[$0].box }
+        let cropArea = area
         let lines = await Task.detached {
             let columns = await Self.columns(in: crop).map { line in
                 var line = line
-                line.box = line.box.offsetBy(dx: area.minX, dy: area.minY)
+                line.box = line.box.offsetBy(dx: cropArea.minX, dy: cropArea.minY)
                 return line
             }
             let rows = Self.recognize(Self.enlarged(crop), correct: true).map { line in
-                Line(text: line.text, box: CGRect(x: area.minX + line.box.minX / 2, y: area.minY + line.box.minY / 2,
+                Line(text: line.text, box: CGRect(x: cropArea.minX + line.box.minX / 2, y: cropArea.minY + line.box.minY / 2,
                                                    width: line.box.width / 2, height: line.box.height / 2), confidence: line.confidence)
             }
             return Self.merge(rows, columns).filter { line in !known.contains { Self.overlap($0, line.box) > 0.3 } }
@@ -219,82 +239,83 @@ final class SnapJob {
     /// so a stray guess (a place name read as Indonesian) is easy to spot.
     /// Returns how many there are to translate.
     private func take(_ found: [Paragraph]) async -> Int {
-        let target = target, (dominant, screen) = await MainActor.run { (self.dominant, self.japanese) }
-        let written = found.filter { $0.text.contains(where: \.isLetter) }  // not just numbers
-        // A Japanese screen around a forced read of just a label, or Japanese the whole read missed.
-        let japanese = screen || Self.language(of: written.map { Self.eastAsian($0.text) }.joined(separator: "\n"))?.languageCode == "ja"
-        // A short paragraph is easily misread, so only a confident guess
-        // overrides the language of the screen as a whole.
-        let foreign: [Paragraph] = written.compactMap { paragraph in
-            var paragraph = paragraph
-            // Beside Latin the detector all but ignores kana; among Chinese or
-            // Korean it doesn't (这是我的の新作品 is Chinese, 99% sure).
-            let guess = Self.language(of: paragraph.text, confidence: 0.8)
-            let asian = ["zh", "ko"].contains(guess?.languageCode?.identifier)
-            paragraph.source = !asian && Self.mostlyJapanese(paragraph.text) ? Locale.Language(identifier: "ja") : guess ?? dominant
-            // Kanji alone (日時：10月12日…) don't say which language they're in,
-            // and the detector leans Traditional Chinese. On a screen whose
-            // Chinese and Japanese text reads as Japanese overall, they're
-            // Japanese too: a word of kana in a corner (a chat's まぼろし)
-            // doesn't make a Chinese post Japanese. Simplified characters
-            // (下载完成后…) are not, so a clear Simplified guess stands.
-            let simplified = paragraph.source?.isSame(as: Locale.Language(identifier: "zh-Hans")) == true
-            if japanese, !simplified, Self.onlyHan(paragraph.text) { paragraph.source = Locale.Language(identifier: "ja") }
-            let native = [Self.language(of: paragraph.text), paragraph.source].contains { $0?.isSame(as: target) == true }
-            return native || paragraph.source == nil ? nil : paragraph
-        }
-        var ready: [Locale.Language] = [], absent: [MissingLanguage] = []
-        for source in foreign.compactMap(\.source) where !(ready + absent.map(\.language)).contains(where: { $0.isSame(as: source) }) {
-            let mine = foreign.filter { $0.source?.isSame(as: source) == true }
-            switch await LanguageAvailability().status(from: source, to: target) {
-            case .installed: ready.append(source)
-            case .supported:
-                // Judged by what Vision read with confidence: its guesses at a
-                // blurry scrap are as likely to be another language altogether.
-                let sure = mine.filter { $0.lines.contains { $0.confidence > 0.4 } }
-                let longest = (sure.isEmpty ? mine : sure).max { Self.weight($0.text) < Self.weight($1.text) }!.text
-                absent.append(MissingLanguage(language: source, sample: longest, weight: sure.isEmpty ? 0 : Self.weight(longest)))
-            default: break  // Translation can't do this pair at all
+        let target = target, dominant = self.dominant, screen = self.japanese
+        let (written, kept, languages, offered) = await Task.detached { () -> ([Paragraph], [Paragraph], [Locale.Language], [MissingLanguage]) in
+            let written = found.filter { $0.text.contains(where: \.isLetter) }  // not just numbers
+            // A Japanese screen around a forced read of just a label, or Japanese the whole read missed.
+            let japanese = screen || Self.language(of: written.map { Self.eastAsian($0.text) }.joined(separator: "\n"))?.languageCode == "ja"
+            // A short paragraph is easily misread, so only a confident guess
+            // overrides the language of the screen as a whole.
+            let foreign: [Paragraph] = written.compactMap { paragraph in
+                var paragraph = paragraph
+                // Beside Latin the detector all but ignores kana; among Chinese or
+                // Korean it doesn't (这是我的の新作品 is Chinese, 99% sure).
+                let guess = Self.language(of: paragraph.text, confidence: 0.8)
+                let asian = ["zh", "ko"].contains(guess?.languageCode?.identifier)
+                paragraph.source = !asian && Self.mostlyJapanese(paragraph.text) ? Locale.Language(identifier: "ja") : guess ?? dominant
+                // Kanji alone (日時：10月12日…) don't say which language they're in,
+                // and the detector leans Traditional Chinese. On a screen whose
+                // Chinese and Japanese text reads as Japanese overall, they're
+                // Japanese too: a word of kana in a corner (a chat's まぼろし)
+                // doesn't make a Chinese post Japanese. Simplified characters
+                // (下载完成后…) are not, so a clear Simplified guess stands.
+                let simplified = paragraph.source?.isSame(as: Locale.Language(identifier: "zh-Hans")) == true
+                if japanese, !simplified, Self.onlyHan(paragraph.text) { paragraph.source = Locale.Language(identifier: "ja") }
+                let native = [Self.language(of: paragraph.text), paragraph.source].contains { $0?.isSame(as: target) == true }
+                return native || paragraph.source == nil ? nil : paragraph
             }
-        }
-        let kept = foreign.filter { paragraph in (ready + absent.map(\.language)).contains { paragraph.source?.isSame(as: $0) == true } }
-        let languages = ready, offered = absent
-        return await MainActor.run {
-            // Two forced reads of one area at once mustn't add it twice, nor a
-            // read that comes out the same as before.
-            let live = paragraphs.indices.filter { !dropped.contains($0) }
-            let held = held
-            let kept = kept.filter { new in
-                !live.contains { i in
-                    Self.overlap(paragraphs[i].box, new.box) > 0.5 && (held.contains(i) || paragraphs[i].text == new.text)
+            var ready: [Locale.Language] = [], absent: [MissingLanguage] = []
+            for source in foreign.compactMap(\.source) where !(ready + absent.map(\.language)).contains(where: { $0.isSame(as: source) }) {
+                let mine = foreign.filter { $0.source?.isSame(as: source) == true }
+                switch await LanguageAvailability().status(from: source, to: target) {
+                case .installed: ready.append(source)
+                case .supported:
+                    // Judged by what Vision read with confidence: its guesses at a
+                    // blurry scrap are as likely to be another language altogether.
+                    let sure = mine.filter { $0.lines.contains { $0.confidence > 0.4 } }
+                    let longest = (sure.isEmpty ? mine : sure).max { Self.weight($0.text) < Self.weight($1.text) }!.text
+                    absent.append(MissingLanguage(language: source, sample: longest, weight: sure.isEmpty ? 0 : Self.weight(longest)))
+                default: break  // Translation can't do this pair at all
                 }
             }
-            // What it was read as before (misread, or waiting on a download)
-            // gives way, even to text now found to need no translating.
-            let stale = live.filter { i in
-                !held.contains(i) && written.contains { Self.overlap($0.box, paragraphs[i].box) > 0.3 && $0.text != paragraphs[i].text }
+            let kept = foreign.filter { paragraph in (ready + absent.map(\.language)).contains { paragraph.source?.isSame(as: $0) == true } }
+            return (written, kept, ready, absent)
+        }.value
+
+        // Two forced reads of one area at once mustn't add it twice, nor a
+        // read that comes out the same as before.
+        let live = paragraphs.indices.filter { !dropped.contains($0) }
+        let held = held
+        let newKept = kept.filter { new in
+            !live.contains { i in
+                Self.overlap(paragraphs[i].box, new.box) > 0.5 && (held.contains(i) || paragraphs[i].text == new.text)
             }
-            let first = paragraphs.count
-            paragraphs += kept
-            onFound(kept.indices.map { (first + $0, kept[$0].box) })
-            drop(stale)
-            // A download offered only for what gave way is taken back.
-            let gone = stale.compactMap { paragraphs[$0].source }.filter { language in
-                !paragraphs.indices.contains { !dropped.contains($0) && paragraphs[$0].source?.isSame(as: language) == true }
-            }
-            missing.removeAll { offer in gone.contains { $0.isSame(as: offer.language) } }
-            if !gone.isEmpty { onWithdrawn(gone) }
-            for language in offered where !missing.contains(where: { $0.language.isSame(as: language.language) }) {
-                missing.append(language)
-            }
-            for language in languages { start(language) }
-            if languages.isEmpty, !offered.isEmpty, sessions.isEmpty { askForMissing() }
-            return kept.count
         }
+        // What it was read as before (misread, or waiting on a download)
+        // gives way, even to text now found to need no translating.
+        let stale = live.filter { i in
+            !held.contains(i) && written.contains { Self.overlap($0.box, paragraphs[i].box) > 0.3 && $0.text != paragraphs[i].text }
+        }
+        let first = paragraphs.count
+        paragraphs += newKept
+        onFound(newKept.indices.map { (first + $0, newKept[$0].box) })
+        drop(stale)
+        // A download offered only for what gave way is taken back.
+        let gone = stale.compactMap { paragraphs[$0].source }.filter { language in
+            !paragraphs.indices.contains { !dropped.contains($0) && paragraphs[$0].source?.isSame(as: language) == true }
+        }
+        missing.removeAll { offer in gone.contains { $0.isSame(as: offer.language) } }
+        if !gone.isEmpty { onWithdrawn(gone) }
+        for language in offered where !missing.contains(where: { $0.language.isSame(as: language.language) }) {
+            missing.append(language)
+        }
+        for language in languages { start(language) }
+        if languages.isEmpty, !offered.isEmpty, sessions.isEmpty { askForMissing() }
+        return newKept.count
     }
 
     /// Translates the chosen languages; for each, macOS first asks for permission to download it.
-    func download(_ languages: [Locale.Language]) {
+    public func download(_ languages: [Locale.Language]) {
         // The languages not chosen: their paragraphs won't be translated.
         drop(paragraphs.indices.filter { i in
             !claimed.contains(i) && !dropped.contains(i) && paragraphs[i].translation.isEmpty
@@ -334,34 +355,52 @@ final class SnapJob {
                                 configuration: .init(source: source, target: target)))
     }
 
-    @MainActor func run(_ session: TranslationSession, for entry: Session) async {
-        let focus = focus ?? CGPoint(x: image.width / 2, y: image.height / 2)
-        let mine = entry.paragraphs.sorted { Self.distance(paragraphs[$0].box, focus) < Self.distance(paragraphs[$1].box, focus) }
-        let requests = mine.map { TranslationSession.Request(sourceText: paragraphs[$0].text, clientIdentifier: "\($0)") }
+    nonisolated func run(_ session: TranslationSession, sessionID: UUID, paragraphIDs: [Int], downloading: Bool) async {
+        let batch = await prepareBatch(paragraphIDs: paragraphIDs)
+        let mine = batch.map(\.id)
+        let requests = batch.map { TranslationSession.Request(sourceText: $0.text, clientIdentifier: "\($0.id)") }
         // Each paragraph is laid in the moment it's translated.
         do {
             for try await response in session.translate(batch: requests) {
                 guard let i = response.clientIdentifier.flatMap(Int.init) else { continue }
-                paragraphs[i].translation = response.targetText
-                // Every other line shows through: a translation that runs long
-                // mustn't paint over its neighbours, translated or not.
-                let own = paragraphs[i].lines.map(\.box)
-                let others = lines.filter { line in !own.contains { Self.overlap($0, line) > 0.5 } }
-                let paragraph = paragraphs[i], painter = painter
-                if let patch = await Task.detached(operation: { painter?.patch(i, paragraph, around: others) }).value {
-                    painted = true
-                    onReady([patch])
-                } else {
-                    drop([i])  // not paintable (a column over the art): no mark left that never shows anything
-                }
+                await applyTranslation(index: i, targetText: response.targetText)
             }
         } catch {
             // Declined, or it can't be translated after all: left as it was, free to try again.
-            drop(mine.filter { paragraphs[$0].translation.isEmpty })
+            await dropUntranslated(mine)
         }
         if Task.isCancelled { return }
-        sessions.removeAll { $0.id == entry.id }
-        if entry.downloading, !downloads.isEmpty { return start(downloads.removeFirst(), downloading: true) }
+        await finishSession(id: sessionID, downloading: downloading)
+    }
+
+    private func prepareBatch(paragraphIDs: [Int]) -> [(id: Int, text: String)] {
+        let focus = focus ?? CGPoint(x: image.width / 2, y: image.height / 2)
+        let mine = paragraphIDs.sorted { Self.distance(paragraphs[$0].box, focus) < Self.distance(paragraphs[$1].box, focus) }
+        return mine.map { ($0, paragraphs[$0].text) }
+    }
+
+    private func applyTranslation(index i: Int, targetText: String) async {
+        paragraphs[i].translation = targetText
+        // Every other line shows through: a translation that runs long
+        // mustn't paint over its neighbours, translated or not.
+        let own = paragraphs[i].lines.map(\.box)
+        let others = lines.filter { line in !own.contains { Self.overlap($0, line) > 0.5 } }
+        let paragraph = paragraphs[i], painter = painter
+        if let patch = await Task.detached(operation: { painter?.patch(i, paragraph, around: others) }).value {
+            painted = true
+            onReady([patch])
+        } else {
+            drop([i])  // not paintable (a column over the art): no mark left that never shows anything
+        }
+    }
+
+    private func dropUntranslated(_ mine: [Int]) {
+        drop(mine.filter { paragraphs[$0].translation.isEmpty })
+    }
+
+    private func finishSession(id: UUID, downloading: Bool) {
+        sessions.removeAll { $0.id == id }
+        if downloading, !downloads.isEmpty { return start(downloads.removeFirst(), downloading: true) }
         guard sessions.isEmpty else { return }
         if !missing.isEmpty { return askForMissing() }
         painted ? onFinished() : onFail()
@@ -381,18 +420,18 @@ final class SnapJob {
     }
 
     /// How much a text says, roughly: a Chinese, Japanese or Korean character counts as two letters.
-    static func weight(_ text: String) -> Int {
+    nonisolated static func weight(_ text: String) -> Int {
         text.unicodeScalars.reduce(0) { sum, c in
             sum + ((0x3040...0x30FF).contains(c.value) || (0x4E00...0x9FFF).contains(c.value) || (0xAC00...0xD7A3).contains(c.value) ? 2 : 1)
         }
     }
 
-    private static func distance(_ box: CGRect, _ point: CGPoint) -> CGFloat {
+    nonisolated private static func distance(_ box: CGRect, _ point: CGPoint) -> CGFloat {
         hypot(max(box.minX - point.x, 0, point.x - box.maxX), max(box.minY - point.y, 0, point.y - box.maxY))
     }
 
     /// Where the lines of text are, without reading them: a fraction of the time.
-    private static func sketch(_ image: CGImage) -> [CGRect] {
+    nonisolated private static func sketch(_ image: CGImage) -> [CGRect] {
         let request = VNDetectTextRectanglesRequest()
         try? VNImageRequestHandler(cgImage: image).perform([request])
         return (request.results ?? []).map { observation in
@@ -407,7 +446,7 @@ final class SnapJob {
     /// which languages the whole read found (left to guess, a quarter took
     /// "ん。" for "ho"), and any line the whole read missed is added.
     /// Text written top to bottom comes from Live Text instead, alongside.
-    private static func lines(in image: CGImage) async -> [Line] {
+    nonisolated private static func lines(in image: CGImage) async -> [Line] {
         async let columns = columns(in: image)
         var lines = recognize(image)
         let languages = hints(lines.map(\.text).joined(separator: "\n"))
@@ -416,30 +455,29 @@ final class SnapJob {
             let x = max((i % 2) * w - pad, 0), y = max((i / 2) * h - pad, 0)
             return CGRect(x: x, y: y, width: min(w + 2 * pad, image.width - x), height: min(h + 2 * pad, image.height - y))
         }
-        var found = [[Line]](repeating: [], count: tiles.count)
-        let lock = NSLock()
+        let found = OSAllocatedUnfairLock(initialState: [[Line]](repeating: [], count: tiles.count))
         DispatchQueue.concurrentPerform(iterations: tiles.count) { i in
             guard let crop = image.cropping(to: tiles[i]) else { return }
-            let lines = recognize(crop, languages: languages).map {
+            let tileLines = recognize(crop, languages: languages).map {
                 Line(text: $0.text, box: $0.box.offsetBy(dx: tiles[i].minX, dy: tiles[i].minY), confidence: $0.confidence)
             }
-            lock.lock(); found[i] = lines; lock.unlock()
+            found.withLock { $0[i] = tileLines }
         }
-        for line in found.joined() where !lines.contains(where: { overlap($0.box, line.box) > 0.3 }) {
+        for line in found.withLock({ $0 }).joined() where !lines.contains(where: { overlap($0.box, line.box) > 0.3 }) {
             lines.append(line)
         }
         return merge(lines, await columns)
     }
 
     /// Vision's rows, less any Live Text read as a column.
-    private static func merge(_ rows: [Line], _ columns: [Line]) -> [Line] {
+    nonisolated private static func merge(_ rows: [Line], _ columns: [Line]) -> [Line] {
         rows.filter { row in !columns.contains { overlap($0.box, row.box) > 0.3 } } + columns
     }
 
     /// Lines written top to bottom (a manga's Japanese), which Vision can't
     /// read but Live Text can. Only Live Text's private lines say where each
     /// one is; should Apple change them, there are none, and Vision's read stands alone.
-    private static func columns(in image: CGImage) async -> [Line] {
+    nonisolated private static func columns(in image: CGImage) async -> [Line] {
         func value(_ object: NSObject, _ key: String) -> Any? {
             object.responds(to: Selector(key)) ? object.value(forKey: key) : nil
         }
@@ -462,7 +500,7 @@ final class SnapJob {
     /// A column trailing off in a dash (したが――) is read as 一, ー, -, | or
     /// even 1, translated as such. After hiragana it can only be the dash;
     /// after kanji it may be a word (世界一), after katakana a long vowel (ハー).
-    private static func dashed(_ text: String) -> String {
+    nonisolated static func dashed(_ text: String) -> String {
         let scalars = Array(text.unicodeScalars.suffix(2))
         guard scalars.count == 2, "一ー-1|｜―‐".unicodeScalars.contains(scalars[1]),
               (0x3041...0x309F).contains(scalars[0].value) else { return text }
@@ -470,7 +508,7 @@ final class SnapJob {
     }
 
     /// The text's main languages (up to three), as Vision names them; empty if it can't tell.
-    private static func hints(_ text: String) -> [String] {
+    nonisolated private static func hints(_ text: String) -> [String] {
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
         let supported = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
@@ -484,7 +522,7 @@ final class SnapJob {
 
     /// `correct`: the dictionary pass. It triples the time and on a whole
     /// screen only touches up proper nouns, but helps a hard-to-read scrap.
-    private static func recognize(_ image: CGImage, correct: Bool = false, languages: [String] = []) -> [Line] {
+    nonisolated private static func recognize(_ image: CGImage, correct: Bool = false, languages: [String] = []) -> [Line] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.automaticallyDetectsLanguage = languages.isEmpty
@@ -501,7 +539,7 @@ final class SnapJob {
     }
 
     /// Twice the size, smoothly: small text reads better.
-    private static func enlarged(_ image: CGImage) -> CGImage {
+    nonisolated private static func enlarged(_ image: CGImage) -> CGImage {
         let big = CIImage(cgImage: image).applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: 2])
         return CIContext().createCGImage(big, from: big.extent) ?? image
     }
@@ -512,7 +550,7 @@ final class SnapJob {
     /// Japanese when its characters say at least half as much as all the
     /// others (Chinese, Japanese and Korean ones two letters' worth each); an
     /// English or Korean sentence quoting ありがとう stays as it is.
-    private static func mostlyJapanese(_ text: String) -> Bool {
+    nonisolated static func mostlyJapanese(_ text: String) -> Bool {
         let scalars = text.unicodeScalars
         func kana(_ c: Unicode.Scalar) -> Bool { (0x3041...0x30FF).contains(c.value) && c.properties.isAlphabetic }  // not ・ or ゠
         guard scalars.contains(where: kana) else { return false }
@@ -522,26 +560,26 @@ final class SnapJob {
     }
 
     /// Just its Chinese characters and kana: beside them, Latin would drown the kana out.
-    private static func eastAsian(_ text: String) -> String {
+    nonisolated static func eastAsian(_ text: String) -> String {
         String(String.UnicodeScalarView(text.unicodeScalars.filter {
             (0x3041...0x30FF).contains($0.value) || (0x3400...0x4DBF).contains($0.value) || (0x4E00...0x9FFF).contains($0.value)
         }))
     }
 
     /// Letters, but every one a Chinese character: no kana, no hangul, no Latin.
-    private static func onlyHan(_ text: String) -> Bool {
+    nonisolated static func onlyHan(_ text: String) -> Bool {
         let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         return !letters.isEmpty && letters.allSatisfy { (0x4E00...0x9FFF).contains($0.value) || (0x3400...0x4DBF).contains($0.value) }
     }
 
     /// How much of the smaller box the two share.
-    private static func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
+    nonisolated static func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
         let shared = a.intersection(b)
         guard !shared.isNull else { return 0 }
         return shared.width * shared.height / max(min(a.width * a.height, b.width * b.height), 1)
     }
 
-    private static func language(of text: String, confidence: Double = 0) -> Locale.Language? {
+    nonisolated static func language(of text: String, confidence: Double = 0) -> Locale.Language? {
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(text)
         guard let (language, sure) = recognizer.languageHypotheses(withMaximum: 1).first, sure >= confidence else { return nil }
@@ -550,30 +588,38 @@ final class SnapJob {
 }
 
 /// A language on screen that isn't downloaded yet, with a sample of the text it was found in.
-struct MissingLanguage: Identifiable {
-    let language: Locale.Language
+public struct MissingLanguage: Identifiable, Sendable {
+    public let language: Locale.Language
     /// Its longest paragraph.
-    let sample: String
-    let weight: Int
-    var id: String { language.maximalIdentifier }
+    public let sample: String
+    public let weight: Int
+    public var id: String { language.maximalIdentifier }
     /// Only scraps (place names on a map, a button) are likely misreads; they start unticked.
-    var likely: Bool { weight >= 20 }
+    public var likely: Bool { weight >= 20 }
 }
 
 /// `.translationTask` only runs inside a window; this is the job's.
-struct TranslationHost: View {
+public struct TranslationHost: View {
     let job: SnapJob
 
-    var body: some View {
+    public init(job: SnapJob) { self.job = job }
+
+    public var body: some View {
         ZStack {
             ForEach(job.sessions) { entry in
-                Color.clear.translationTask(entry.configuration) { session in await job.run(session, for: entry) }
+                let job = self.job
+                let id = entry.id
+                let paragraphIDs = entry.paragraphs
+                let downloading = entry.downloading
+                Color.clear.translationTask(entry.configuration) { @Sendable session in
+                    await job.run(session, sessionID: id, paragraphIDs: paragraphIDs, downloading: downloading)
+                }
             }
         }
     }
 }
 
-struct Line {
+struct Line: Sendable {
     let text: String
     var box: CGRect
     /// Vision's own: 1 or 0.5 for text it's sure of, 0.3 for its guesses at a scrap.
@@ -592,7 +638,7 @@ struct Line {
 /// Lines that read as one block: stacked closely, about the same size, and
 /// overlapping sideways. It's translated as a whole, since a sentence often
 /// wraps across lines.
-struct Paragraph {
+struct Paragraph: Sendable {
     var lines: [Line]
     var source: Locale.Language?
     var translation = ""
@@ -644,7 +690,7 @@ struct Paragraph {
 
     /// A block split where a line stops well short of the others: a list's
     /// items, a heading over its text. A sentence that wraps runs to the edge.
-    private var items: [Paragraph] {
+    var items: [Paragraph] {
         let widest = lines.map(\.box.width).max() ?? 0
         var items: [Paragraph] = [], current: [Line] = []
         for (i, line) in lines.enumerated() {
@@ -668,16 +714,16 @@ struct Paragraph {
 /// One paragraph's translation, ready to lay over the original: its box
 /// filled with the colour around it and the translation written in the
 /// original's text colour. Pixels, top-left origin.
-struct Patch: Identifiable {
-    let id: Int
+public struct Patch: Identifiable, Sendable {
+    public let id: Int
     /// Where it's drawn: the paragraph, and any room its translation ran into.
-    let box: CGRect
-    let image: CGImage
+    public let box: CGRect
+    public let image: CGImage
     /// The paragraph it translates, for hovering and dragging.
-    let source: CGRect
+    public let source: CGRect
 }
 
-final class Painter {
+public final class Painter: Sendable {
     private let pixels: Data
     private let width: Int, height: Int
 
@@ -848,7 +894,7 @@ final class Painter {
     }
 
     /// The original with every patch laid over it, as `--snap` writes it out.
-    static func compose(_ patches: [Patch], over image: CGImage) -> CGImage? {
+    public static func compose(_ patches: [Patch], over image: CGImage) -> CGImage? {
         let width = image.width, height = image.height
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -885,18 +931,12 @@ final class Painter {
         return common.reduce(.zero, +) / Double(common.count)
     }
 
-    private static func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
-        let shared = a.intersection(b)
-        guard !shared.isNull else { return 0 }
-        return shared.width * shared.height / max(min(a.width * a.height, b.width * b.height), 1)
-    }
-
     private static func distance(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> Double { ((a - b) * (a - b)).sum().squareRoot() }
     private static func luminance(_ c: SIMD3<Double>) -> Double { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
     private static func color(_ c: SIMD3<Double>) -> NSColor { NSColor(srgbRed: c.x, green: c.y, blue: c.z, alpha: 1) }
 }
 
-extension Locale.Language {
+public extension Locale.Language {
     /// Same language in the same script: Simplified and Traditional Chinese
     /// differ, British and American English don't.
     func isSame(as other: Locale.Language) -> Bool {

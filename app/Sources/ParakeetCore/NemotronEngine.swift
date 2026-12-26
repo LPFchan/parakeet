@@ -1,18 +1,20 @@
 import FluidAudio
 import Foundation
+import os
 
 /// Locked text is `final` when it ends a sentence (with its full stop), and a
 /// `fragment` when the sentence may go on: cut because it ran long, or at a
 /// pause, which speakers also take mid-sentence.
-enum EngineEvent { case downloading(Double), preparing, ready, partial(String), final(String), fragment(String), exited(String) }
+public enum EngineEvent: Sendable { case downloading(Double), preparing, ready, partial(String), final(String), fragment(String), exited(String) }
 
 /// Anything that turns 16 kHz mono float32 PCM into caption events.
-protocol Engine {
+public protocol Engine: AnyObject, Sendable {
     func send(_ pcm: Data)
     func stop()
+    func finish() async
 }
 
-extension Engine {
+public extension Engine {
     /// Tells the engine no more audio is coming, so anything still buffered
     /// is transcribed too. Default: nothing extra to do.
     func finish() async {}
@@ -22,19 +24,20 @@ extension Engine {
 /// automatically) running on the Neural Engine via FluidAudio. Each 560 ms
 /// chunk is encoded once and emitted tokens are never revised, so there is no
 /// re-transcription loop at all.
-final class NemotronEngine: Engine {
+public final class NemotronEngine: Engine {
     private static let chunk = 8_960     // 560 ms
     private static let pauseChunks = 2   // chunks without new tokens that end an utterance
 
-    private let lock = NSLock()
-    private var incoming: [Float] = []
-    private var task: Task<Void, Never>?
+    private let incoming = OSAllocatedUnfairLock<[Float]>(initialState: [])
+    private let task = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     /// `rehearseFirstLaunch` plays a fake model download and the first-time
     /// preparation pause before loading the real (cached) model.
-    init(rehearseFirstLaunch: Bool = false, onEvent: @escaping (EngineEvent) -> Void) {
-        let emit = { (event: EngineEvent) in DispatchQueue.main.async { onEvent(event) } }
-        task = Task.detached(priority: .userInitiated) { [weak self] in
+    public init(rehearseFirstLaunch: Bool = false, onEvent: @escaping @MainActor @Sendable (EngineEvent) -> Void) {
+        let emit: @Sendable (EngineEvent) -> Void = { event in
+            DispatchQueue.main.async { MainActor.assumeIsolated { onEvent(event) } }
+        }
+        let work = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 if rehearseFirstLaunch {
                     for percent in 0...100 {
@@ -56,17 +59,18 @@ final class NemotronEngine: Engine {
                 emit(.exited(error.localizedDescription))
             }
         }
+        task.withLock { $0 = work }
     }
 
-    func send(_ pcm: Data) {
+    public func send(_ pcm: Data) {
         let samples = pcm.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
         // Loud mixes and resampling overshoot past full scale.
-        lock.withLock { incoming.append(contentsOf: samples.map { $0.isFinite ? min(1, max(-1, $0)) : 0 }) }
+        incoming.withLock { $0.append(contentsOf: samples.map { $0.isFinite ? min(1, max(-1, $0)) : 0 }) }
     }
 
-    func stop() { task?.cancel() }
+    public func stop() { task.withLock { $0 }?.cancel() }
 
-    private func run(_ asr: StreamingNemotronMultilingualAsrManager, emit: @escaping (EngineEvent) -> Void) async throws {
+    private func run(_ asr: StreamingNemotronMultilingualAsrManager, emit: @escaping @Sendable (EngineEvent) -> Void) async throws {
         let chunk = Self.chunk
         var pending: [Float] = []
         var committed = 0   // characters of the running transcript already locked in
@@ -75,9 +79,9 @@ final class NemotronEngine: Engine {
         var waited = 0      // chunks the unlocked text has been waiting
 
         while !Task.isCancelled {
-            pending += lock.withLock { () -> [Float] in
-                defer { incoming.removeAll(keepingCapacity: true) }
-                return incoming
+            pending += incoming.withLock { buf -> [Float] in
+                defer { buf.removeAll(keepingCapacity: true) }
+                return buf
             }
             guard pending.count >= chunk else {
                 try await Task.sleep(for: .milliseconds(20))
@@ -134,7 +138,7 @@ final class NemotronEngine: Engine {
     /// Just past the last of `marks` that ends a finished word: followed by a
     /// space ("fast. The", not "3.5"), a sentence end right after a letter,
     /// or any CJK mark. A space counts once the next word has begun.
-    private static func lastBreak(in text: Substring, at marks: String) -> String.Index? {
+    static func lastBreak(in text: Substring, at marks: String) -> String.Index? {
         for mark in text.indices.reversed() where marks.contains(text[mark]) {
             let after = text.index(after: mark)
             let next = after < text.endIndex ? text[after] : nil

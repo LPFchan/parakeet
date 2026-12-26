@@ -1,4 +1,6 @@
 import AppKit
+import os
+import ParakeetCore
 import ServiceManagement
 import Sparkle
 import SwiftUI
@@ -29,7 +31,7 @@ enum EngineKind: String {
         }
     }
 
-    func make(rehearseFirstLaunch: Bool, onEvent: @escaping (EngineEvent) -> Void) -> Engine {
+    func make(rehearseFirstLaunch: Bool, onEvent: @escaping @MainActor @Sendable (EngineEvent) -> Void) -> Engine {
         switch self {
         case .nemotron: return NemotronEngine(rehearseFirstLaunch: rehearseFirstLaunch, onEvent: onEvent)
         case .ultra: return UltraEngine(rehearseFirstLaunch: rehearseFirstLaunch, onEvent: onEvent)
@@ -37,6 +39,7 @@ enum EngineKind: String {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let captions = Captions()
     private let translator = Translator()
@@ -47,8 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = SystemAudioTap()
     // Into the captions' language, else the user's own if Translation knows it, else English.
     private lazy var snap = SnapTranslate { [translator] in
-        if let target = translator.target { return target }
-        let supported = await LanguageAvailability().supportedLanguages
+        if let target = await translator.target { return target }
+        let supported = await Translator.supportedLanguages()
         return supported.first { $0.isSame(as: Locale.current.language) } ?? Locale.Language(identifier: "en")
     }
     private lazy var updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
@@ -87,14 +90,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = snap
         SystemAudioTap.onOutputDeviceChange { [weak self] in self?.restartTap() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [captions, translator] _ in
-            if captions.partial.isEmpty { translator.settle(after: 2) }  // nobody mid-sentence
-            // Fade out once nobody has spoken for a while; the original and its
-            // translation go together, though the translation arrives later.
-            let shown = translator.target == nil ? [captions] : [captions, translator.output]
-            if shown.allSatisfy({ $0.idle > 6 }) { shown.forEach { $0.clear() }; translator.quiet() }
+            MainActor.assumeIsolated {
+                if captions.partial.isEmpty { translator.settle(after: 2) }  // nobody mid-sentence
+                // Fade out once nobody has spoken for a while; the original and its
+                // translation go together, though the translation arrives later.
+                let shown = translator.target == nil ? [captions] : [captions, translator.output]
+                if shown.allSatisfy({ $0.idle > 6 }) { shown.forEach { $0.clear() }; translator.quiet() }
+            }
         }
         DistributedNotificationCenter.default().addObserver(forName: Control.command, object: nil, queue: .main) { [weak self] note in
-            self?.run(command: note.object as? String ?? "")
+            let command = note.object as? String ?? ""
+            MainActor.assumeIsolated { self?.run(command: command) }
         }
     }
 
@@ -222,8 +228,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startListening() {
+        guard let engine else { return }
         do {
-            try tap.start { [weak self] pcm in self?.engine?.send(pcm) }
+            try tap.start { pcm in engine.send(pcm) }
             listening = true
             status = String(localized: "Listening to system audio")
             panel.orderFrontRegardless()
@@ -280,17 +287,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 extension AppDelegate: SPUStandardUserDriverDelegate {
     // A menu bar app is never the active app, so Sparkle would leave an update it
     // found waiting behind other windows. Bring it to the front instead.
-    var supportsGentleScheduledUpdateReminders: Bool { true }
+    nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
 
-    func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
+    nonisolated func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
         immediateFocus
     }
 
-    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
         guard !handleShowingUpdate else { return }
         DispatchQueue.main.async { [self] in
-            NSApp.activate()
-            updater.checkForUpdates(nil)
+            MainActor.assumeIsolated {
+                NSApp.activate()
+                updater.checkForUpdates(nil)
+            }
         }
     }
 }
@@ -319,46 +328,40 @@ if let first = commands.first, ["status", "captions"].contains(first) {
 // `Parakeet --bench file.wav` plays a 16 kHz float32 WAV into the engine in
 // real time and prints what it heard and the CPU time it took.
 if commands.count == 2, commands[0] == "--bench" {
-    let data = try! Data(contentsOf: URL(fileURLWithPath: commands[1]))
-    // Find the start of the "data" chunk's payload: its own 4-byte size field
-    // sits between the id and the samples, and other chunks may come first.
-    var pcm = Data()
-    var offset = 12  // past RIFF size and WAVE id
-    while offset + 8 <= data.count {
-        let id = data[offset..<offset + 4]
-        let size = data[offset + 4..<offset + 8].withUnsafeBytes { $0.load(as: UInt32.self) }
-        if id == Data("data".utf8) {
-            pcm = data[(offset + 8)..<min(offset + 8 + Int(size), data.count)]
-            break
-        }
-        offset += 8 + Int(size) + Int(size % 2)  // chunks are 2-byte aligned
+    let pcm: Data
+    do {
+        pcm = try SystemAudioTap.readPCM16kFloat32(from: URL(fileURLWithPath: commands[1]))
+    } catch {
+        print("can't read", commands[1], error.localizedDescription)
+        exit(2)
     }
-    guard !pcm.isEmpty else { print("no data chunk in", commands[1]); exit(2) }
     let started = Date()
-    var engine: Engine?
-    engine = EngineKind.current.make(rehearseFirstLaunch: false) { event in
+    let engineBox = OSAllocatedUnfairLock<(any Engine)?>(initialState: nil)
+    let benchEngine = EngineKind.current.make(rehearseFirstLaunch: false) { event in
         let t = String(format: "%5.2f", Date().timeIntervalSince(started))
         switch event {
         case .downloading, .preparing: break
         case .ready:
             print(t, "ready")
-            DispatchQueue.global().async {
+            Task.detached {
                 func cpuTime() -> Double {
                     var usage = rusage(); getrusage(RUSAGE_SELF, &usage)
                     return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
                 }
+                let activeEngine = engineBox.withLock { $0 }
                 let cpu0 = cpuTime(), t0 = Date()
                 let step = 1600 * 4
                 for i in stride(from: pcm.startIndex, to: pcm.endIndex, by: step) {
-                    engine?.send(pcm[i..<min(i + step, pcm.endIndex)])
-                    Thread.sleep(forTimeInterval: 0.1)
+                    activeEngine?.send(pcm[i..<min(i + step, pcm.endIndex)])
+                    try? await Task.sleep(for: .milliseconds(100))
                 }
                 // The tap keeps streaming silence after speech stops.
-                for _ in 0..<30 { engine?.send(Data(count: step)); Thread.sleep(forTimeInterval: 0.1) }
+                for _ in 0..<30 {
+                    activeEngine?.send(Data(count: step))
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
                 // Ultra's sliding window still holds up to a chunk of audio; flush it.
-                let sem = DispatchSemaphore(value: 0)
-                Task { await engine?.finish(); sem.signal() }
-                sem.wait()
+                await activeEngine?.finish()
                 print(String(format: "cpu %.0f%% of one core", (cpuTime() - cpu0) / Date().timeIntervalSince(t0) * 100))
                 exit(0)
             }
@@ -368,6 +371,7 @@ if commands.count == 2, commands[0] == "--bench" {
         case .exited(let reason): print("exited:", reason); exit(1)
         }
     }
+    engineBox.withLock { $0 = benchEngine }
     RunLoop.main.run()
 }
 
@@ -395,8 +399,17 @@ if commands.count >= 3, commands[0] == "--snap" {
         job.download(ProcessInfo.processInfo.environment["PARAKEET_DOWNLOAD"] == nil ? [] : missing.filter(\.likely).map(\.language))
     }
     job.onFinished = {
-        try! NSBitmapImageRep(cgImage: Painter.compose(patches, over: source)!).representation(using: .png, properties: [:])!
-            .write(to: URL(fileURLWithPath: commands[2]))
+        guard let composed = Painter.compose(patches, over: source),
+              let png = NSBitmapImageRep(cgImage: composed).representation(using: .png, properties: [:]) else {
+            print("can't encode", commands[2])
+            exit(1)
+        }
+        do {
+            try png.write(to: URL(fileURLWithPath: commands[2]))
+        } catch {
+            print("can't write", commands[2], error.localizedDescription)
+            exit(1)
+        }
         print(String(format: "%.2f s", Date().timeIntervalSince(started)))
         exit(0)
     }

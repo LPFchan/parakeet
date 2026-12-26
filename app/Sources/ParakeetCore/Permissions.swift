@@ -5,7 +5,7 @@ import PermissionFlow
 /// System Settings at the right list with PermissionFlow's floating panel
 /// beside it, to drag Parakeet into. No system prompt on top of it.
 @MainActor
-enum ScreenRecording {
+public enum ScreenRecording {
     static let controller = PermissionFlow.makeController(configuration: .init(requiredAppURLs: [Bundle.main.bundleURL]))
 
     static func open() {
@@ -17,7 +17,7 @@ enum ScreenRecording {
     /// copy of Parakeet: a running app keeps its first answer, so a grant
     /// made in System Settings meanwhile never shows up in-process. Blocks
     /// for the child's run (tens of milliseconds); keep it off the main thread.
-    nonisolated static var allowed: Bool {
+    nonisolated public static var allowed: Bool {
         let checker = Process()
         checker.executableURL = Bundle.main.executableURL
         checker.arguments = [checkFlag]
@@ -29,5 +29,5 @@ enum ScreenRecording {
     }
 
     /// Started as the checker: answer through the exit status, before any UI.
-    nonisolated static let checkFlag = "--check-screen-recording"
+    nonisolated public static let checkFlag = "--check-screen-recording"
 }

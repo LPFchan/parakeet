@@ -5,27 +5,30 @@ import Translation
 
 /// One continuous run of text per burst of speech. New characters type in
 /// a few at a time instead of popping in, so the eye can follow them.
+@MainActor
 @Observable
-final class Captions {
-    private(set) var transcript: [String] = []
-    private(set) var locked = ""
-    private(set) var partial = ""
-    private(set) var revealed = 0
+public final class Captions {
+    public private(set) var transcript: [String] = []
+    public private(set) var locked = ""
+    public private(set) var partial = ""
+    public private(set) var revealed = 0
     private var lastUpdate = Date()
     @ObservationIgnored private var ticker: Timer?
 
-    var isEmpty: Bool { locked.isEmpty && partial.isEmpty }
+    public init() {}
+
+    public var isEmpty: Bool { locked.isEmpty && partial.isEmpty }
     private var target: Int { full.count }
     private var full: String { locked.isEmpty || partial.isEmpty ? locked + partial : locked + " " + partial }
 
     /// The typed-in part, split into locked (bright) and still-changing (dim).
-    var visible: (locked: String, partial: String) {
+    public var visible: (locked: String, partial: String) {
         let shown = String(full.prefix(revealed))
         let split = min(shown.count, locked.count)
         return (String(shown.prefix(split)), String(shown.dropFirst(split)))
     }
 
-    func lock(_ text: String) {
+    public func lock(_ text: String) {
         // Streaming models can deliver a sentence's full stop after the pause.
         let attaches = text.first.map { ".,?!。、？！".contains($0) } ?? false
         if attaches, !transcript.isEmpty { transcript[transcript.count - 1] += text } else { transcript.append(text) }
@@ -46,15 +49,15 @@ final class Captions {
         changed()
     }
 
-    func update(_ text: String) {
+    public func update(_ text: String) {
         partial = text
         changed()
     }
 
     /// Seconds since the text last changed, while nothing more is on its way.
-    var idle: TimeInterval { partial.isEmpty ? Date().timeIntervalSince(lastUpdate) : 0 }
+    public var idle: TimeInterval { partial.isEmpty ? Date().timeIntervalSince(lastUpdate) : 0 }
 
-    func clear() {
+    public func clear() {
         guard !isEmpty else { return }
         locked = ""
         partial = ""
@@ -66,11 +69,15 @@ final class Captions {
         revealed = min(revealed, target)
         guard ticker == nil else { return }
         ticker = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] timer in
-            guard let self else { return timer.invalidate() }
-            let remaining = target - revealed
-            if remaining <= 0 { timer.invalidate(); ticker = nil; return }
-            // Close the gap in ~150 ms whatever its size, but never jump a whole word at once.
-            revealed += min(max(1, remaining / 5), 6)
+            let done = MainActor.assumeIsolated { () -> Bool in
+                guard let self else { return true }
+                let remaining = self.target - self.revealed
+                if remaining <= 0 { self.ticker = nil; return true }
+                // Close the gap in ~150 ms whatever its size, but never jump a whole word at once.
+                self.revealed += min(max(1, remaining / 5), 6)
+                return false
+            }
+            if done { timer.invalidate() }
         }
     }
 }
@@ -79,10 +86,11 @@ final class Captions {
 /// the original. Sentences already in the target language pass through, and
 /// so does speech in a language that isn't downloaded: it's offered for
 /// download once it's clearly what's being spoken.
+@MainActor
 @Observable
-final class Translator {
-    let output = Captions()
-    var target = UserDefaults.standard.string(forKey: "translateTo").map(Locale.Language.init(identifier:)) {
+public final class Translator {
+    public let output = Captions()
+    public var target = UserDefaults.standard.string(forKey: "translateTo").map(Locale.Language.init(identifier:)) {
         didSet {
             UserDefaults.standard.set(target?.minimalIdentifier, forKey: "translateTo")
             queue.removeAll(); draft = ""; output.clear(); hearingNative = false
@@ -91,14 +99,14 @@ final class Translator {
     }
     /// The language translated into is taken as the user's own: while the
     /// speech is in it, there is nothing to caption and the box hides.
-    private(set) var hearingNative = false
+    public private(set) var hearingNative = false
     /// The speech is in a language that can't be translated (yet): the box
     /// shows it as heard, large, as with translation off.
-    private(set) var passing = false
+    public private(set) var passing = false
     /// A language heard clearly but not downloaded, offered under the box.
-    private(set) var offer: Locale.Language?
+    public private(set) var offer: Locale.Language?
     /// What Translation can translate into, by name.
-    private(set) var languages: [Locale.Language] = []
+    public private(set) var languages: [Locale.Language] = []
     /// The language being heard, when it's downloaded. Translation needs it
     /// spelled out: left to detect it, the framework stops to ask the user.
     private var source: Locale.Language?
@@ -122,72 +130,104 @@ final class Translator {
     @ObservationIgnored private var lastPiece = Date()
     @ObservationIgnored private var wake: AsyncStream<Void>.Continuation?
 
-    init() {
+    public init() {
         Task { @MainActor in
-            languages = await LanguageAvailability().supportedLanguages.sorted { Self.name($0) < Self.name($1) }
+            languages = await Self.supportedLanguages().sorted { Self.name($0) < Self.name($1) }
         }
     }
 
-    static func name(_ language: Locale.Language) -> String {
+    nonisolated public static func supportedLanguages() async -> [Locale.Language] {
+        await LanguageAvailability().supportedLanguages
+    }
+
+    public static func name(_ language: Locale.Language) -> String {
         Locale.current.localizedString(forIdentifier: language.minimalIdentifier) ?? language.minimalIdentifier
     }
 
     /// Drives `.translationTask`, which restarts `run` when either language changes.
     var configuration: TranslationSession.Configuration? { target.map { .init(source: source, target: $0) } }
 
-    func translate(_ text: String, ends: Bool) {
+    public func translate(_ text: String, ends: Bool) {
         guard target != nil else { return }
         queue.append((text, ends))
         wake?.yield()
     }
 
-    /// Works through the queue, one sentence at a time and in order. On the
-    /// main actor: the captions it feeds are UI state, typed in by a main-thread timer.
-    @MainActor func run(_ session: TranslationSession) async {
+    private enum NextTranslation: Sendable {
+        case translate(text: String, ends: Bool)
+        case wait
+        case stop
+    }
+
+    /// Works through the queue, one sentence at a time and in order. Runs
+    /// nonisolated so `session` never crosses onto the main actor, while all
+    /// caption and queue state stays isolated on `@MainActor`.
+    nonisolated func run(_ session: TranslationSession) async {
         let (signals, wake) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
-        self.wake = wake
+        await MainActor.run { self.wake = wake }
         wake.yield()  // anything queued while the session was starting
         for await _ in signals {
-            while let (piece, ends) = queue.first {
-                let text = draft.isEmpty ? piece : draft + " " + piece
-                let heard = Self.language(of: text, leaning: speech.map { Locale.Language(languageCode: $0) })
-                if heard == target?.languageCode {  // hidden anyway; nothing to show
-                    queue.removeFirst()
-                    draft = ""
-                    output.clear()
+            while true {
+                switch await nextTranslation() {
+                case .wait:
+                    break
+                case .stop:
+                    return
+                case .translate(let text, let ends):
+                    let result = try? await session.translate(text)
+                    if Task.isCancelled { return }  // keep it queued for the next session
+                    await finishTranslation(text: text, translated: result?.targetText, ends: ends)
                     continue
                 }
-                if let heard { speech = heard }
-                // Nothing heard clearly yet: show it as heard.
-                guard let speech else { pass(); continue }
-                if speech != source?.languageCode {
-                    // Never a session for a language that isn't downloaded: macOS would
-                    // stop to ask about it on every switch, or (when it can't show
-                    // its prompt) wait for an answer forever, translating nothing more.
-                    let status = await status(of: speech)
-                    if Task.isCancelled { return }
-                    if status == .installed {
-                        source = Locale.Language(languageCode: speech)  // a session for the new language picks it up
-                        return
-                    }
-                    pass()
-                    if status == .supported { consider(speech, piece) }
-                    continue
-                }
-                passing = false
-                let result = try? await session.translate(text)
-                if Task.isCancelled { return }  // keep it queued for the next session
-                queue.removeFirst()
-                lastPiece = .now
-                // Ends the sentence, or it has run on for long enough (no punctuation at all).
-                if ends || text.count > 400 {
-                    draft = ""
-                    output.lock(result?.targetText ?? text)
-                } else {
-                    draft = text
-                    output.update(result?.targetText ?? text)
-                }
+                break
             }
+        }
+    }
+
+    private func nextTranslation() async -> NextTranslation {
+        while let (piece, ends) = queue.first {
+            let text = draft.isEmpty ? piece : draft + " " + piece
+            let heard = Self.language(of: text, leaning: speech.map { Locale.Language(languageCode: $0) })
+            if heard == target?.languageCode {  // hidden anyway; nothing to show
+                queue.removeFirst()
+                draft = ""
+                output.clear()
+                continue
+            }
+            if let heard { speech = heard }
+            // Nothing heard clearly yet: show it as heard.
+            guard let speech else { pass(); continue }
+            if speech != source?.languageCode {
+                // Never a session for a language that isn't downloaded: macOS would
+                // stop to ask about it on every switch, or (when it can't show
+                // its prompt) wait for an answer forever, translating nothing more.
+                let status = await status(of: speech)
+                if Task.isCancelled { return .stop }
+                if status == .installed {
+                    source = Locale.Language(languageCode: speech)  // a session for the new language picks it up
+                    return .stop
+                }
+                pass()
+                if status == .supported { consider(speech, piece) }
+                continue
+            }
+            passing = false
+            return .translate(text: text, ends: ends)
+        }
+        return .wait
+    }
+
+    private func finishTranslation(text: String, translated: String?, ends: Bool) {
+        guard !queue.isEmpty else { return }
+        queue.removeFirst()
+        lastPiece = .now
+        // Ends the sentence, or it has run on for long enough (no punctuation at all).
+        if ends || text.count > 400 {
+            draft = ""
+            output.lock(translated ?? text)
+        } else {
+            draft = text
+            output.update(translated ?? text)
         }
     }
 
@@ -202,9 +242,13 @@ final class Translator {
     private func status(of language: Locale.LanguageCode) async -> LanguageAvailability.Status? {
         guard let target else { return nil }
         if let status = known[language] { return status }
-        let status = await LanguageAvailability().status(from: Locale.Language(languageCode: language), to: target)
+        let status = await Self.availability(from: Locale.Language(languageCode: language), to: target)
         if status != .supported { known[language] = status }
         return status
+    }
+
+    nonisolated private static func availability(from source: Locale.Language, to target: Locale.Language) async -> LanguageAvailability.Status {
+        await LanguageAvailability().status(from: source, to: target)
     }
 
     /// Offers a language once it's clearly being spoken: two pieces of it,
@@ -236,11 +280,11 @@ final class Translator {
     }
 
     /// Nobody's speaking: an offer nobody answered goes with the captions.
-    func quiet() { offer = nil }
+    public func quiet() { offer = nil }
 
     /// A sentence that stopped without its full stop: lock its draft once
     /// nothing more has come for a while.
-    func settle(after seconds: TimeInterval) {
+    public func settle(after seconds: TimeInterval) {
         guard !draft.isEmpty, queue.isEmpty, Date().timeIntervalSince(lastPiece) > seconds else { return }
         draft = ""
         output.lock(output.partial)
@@ -248,7 +292,7 @@ final class Translator {
 
     /// Follows the speech, live text included, so the box hides as soon as it
     /// turns native and comes back when it doesn't. Returns whether it switched.
-    func hear(_ text: String) -> Bool {
+    public func hear(_ text: String) -> Bool {
         guard target != nil, text.count >= 12,
               let heard = Self.language(of: text, confidence: 0.8) else { return false }
         let native = heard == target?.languageCode
@@ -275,7 +319,7 @@ final class Translator {
 final class DownloadPrompt: NSPanel {
     private let previous = NSWorkspace.shared.frontmostApplication
 
-    init(source: Locale.Language, target: Locale.Language, at point: CGPoint, done: @escaping () -> Void) {
+    init(source: Locale.Language, target: Locale.Language, at point: CGPoint, done: @escaping @MainActor @Sendable () -> Void) {
         super.init(contentRect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .statusBar
         backgroundColor = .clear
@@ -300,21 +344,22 @@ final class DownloadPrompt: NSPanel {
 
 private struct DownloadHost: View {
     let configuration: TranslationSession.Configuration
-    let done: () -> Void
+    let done: @MainActor @Sendable () -> Void
 
     var body: some View {
         // Turned down, it throws; either way the answer is in.
-        Color.clear.translationTask(configuration) { session in
+        let done = self.done
+        Color.clear.translationTask(configuration) { @Sendable session in
             try? await session.prepareTranslation()
-            done()
+            await MainActor.run { done() }
         }
     }
 }
 
 /// A floating, draggable caption box that stays above
 /// other windows, including full-screen apps.
-final class CaptionPanel: NSPanel {
-    init(captions: Captions, translator: Translator, onClose: @escaping () -> Void, onCopy: @escaping () -> Void) {
+public final class CaptionPanel: NSPanel {
+    public init(captions: Captions, translator: Translator, onClose: @escaping () -> Void, onCopy: @escaping () -> Void) {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = .statusBar
@@ -349,7 +394,7 @@ final class CaptionPanel: NSPanel {
 
     private var prompt: DownloadPrompt?
 
-    override var canBecomeKey: Bool { false }
+    public override var canBecomeKey: Bool { false }
 }
 
 struct CaptionView: View {
@@ -428,7 +473,9 @@ struct CaptionView: View {
             }
         }
         .animation(.easeOut(duration: 0.3), value: shown)
-        .translationTask(translator?.configuration) { session in await translator?.run(session) }
+        .translationTask(translator?.configuration) { @Sendable [translator] session in
+            await translator?.run(session)
+        }
     }
 }
 

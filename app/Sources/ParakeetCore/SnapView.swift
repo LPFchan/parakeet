@@ -35,11 +35,13 @@ final class SnapPanel: NSPanel {
         reclaim = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let self, !view.closing,
-                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.activationPolicy == .regular, app != .current else { return }
-            makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                guard let self, !self.view.closing,
+                      let app, app.activationPolicy == .regular, app != .current else { return }
+                self.makeKeyAndOrderFront(nil)
+                NSApp.activate()
+            }
         }
     }
 
@@ -250,7 +252,9 @@ final class SnapView: NSView {
         guard !closing else { return }
         // The pointer is followed by its position: a sheet over another app
         // doesn't reliably get mouse-moved events.
-        follow = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { [weak self] _ in self?.track() }
+        follow = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.track() }
+        }
     }
 
     /// The translations are in: the picture lights up, and each waits, unseen, over its paragraph.
@@ -659,7 +663,8 @@ final class SnapView: NSView {
         edge.extent = CGRect(x: 0, y: 0, width: size.width * k, height: size.height * k)
         edge.radius = Float(corner * k)
         edge.color = .white
-        let fade = edge.outputImage!.composited(over: edge.outputImage!.applyingGaussianBlur(sigma: spread * 0.42 * k))
+        guard let edgeImage = edge.outputImage else { return nil }
+        let fade = edgeImage.composited(over: edgeImage.applyingGaussianBlur(sigma: spread * 0.42 * k))
         let glow = fitted.clampedToExtent()
             .applyingGaussianBlur(sigma: 14)
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.9, kCIInputBrightnessKey: 0.1])
@@ -670,6 +675,7 @@ final class SnapView: NSView {
 }
 
 /// What the strip under the picture shows.
+@MainActor
 @Observable
 final class Strip {
     /// Every translation shown at once instead of on hover; remembered.
