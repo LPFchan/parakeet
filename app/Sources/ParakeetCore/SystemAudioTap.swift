@@ -3,13 +3,15 @@ import CoreAudio
 
 /// Captures everything the Mac plays (Core Audio process tap, macOS 14.2+)
 /// and delivers it as mono float32 PCM at 16 kHz.
-final class SystemAudioTap {
+public final class SystemAudioTap {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     private let queue = DispatchQueue(label: "parakeet.tap", qos: .userInitiated)
 
-    func start(onAudio: @escaping (Data) -> Void) throws {
+    public init() {}
+
+    public func start(onAudio: @escaping @Sendable (Data) -> Void) throws {
         // A running tap would otherwise keep the Mac from idle-sleeping.
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertySleepingIsAllowed, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var sleepingIsAllowed: UInt32 = 1
@@ -61,7 +63,7 @@ final class SystemAudioTap {
         try check(AudioDeviceStart(aggregateID, procID), "start device")
     }
 
-    func stop() {
+    public func stop() {
         if aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, procID)
             if let procID { AudioDeviceDestroyIOProcID(aggregateID, procID) }
@@ -76,9 +78,53 @@ final class SystemAudioTap {
     /// The tap is clocked by the default output device. When that changes
     /// (headphones plugged in or disconnected), `handler` runs on the main
     /// queue so the tap can be rebuilt on the new device.
-    static func onOutputDeviceChange(_ handler: @escaping () -> Void) {
+    public static func onOutputDeviceChange(_ handler: @escaping @MainActor @Sendable () -> Void) {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) { _, _ in handler() }
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) { _, _ in
+            MainActor.assumeIsolated { handler() }
+        }
+    }
+
+    /// Reads an audio file (such as a WAV clip for `--bench`) as 16 kHz mono float32 PCM.
+    public static func readPCM16kFloat32(from url: URL) throws -> Data {
+        let file = try AVAudioFile(forReading: url)
+        let inputFormat = file.processingFormat
+        let frameCount = AVAudioFrameCount(file.length)
+        guard frameCount > 0,
+              let input = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount)
+        else { throw TapError("empty audio file") }
+        try file.read(into: input)
+        guard input.frameLength > 0 else { throw TapError("empty audio file") }
+
+        let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
+        guard let target else { throw TapError("unsupported target format") }
+
+        if inputFormat.sampleRate == 16_000, inputFormat.channelCount == 1,
+           inputFormat.commonFormat == .pcmFormatFloat32, !inputFormat.isInterleaved,
+           let samples = input.floatChannelData?[0] {
+            return Data(bytes: samples, count: Int(input.frameLength) * MemoryLayout<Float>.size)
+        }
+
+        guard let converter = AVAudioConverter(from: inputFormat, to: target) else {
+            throw TapError("can't convert audio format")
+        }
+        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * 16_000 / inputFormat.sampleRate)) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
+            throw TapError("can't allocate conversion buffer")
+        }
+        var fed = false
+        var conversionError: NSError?
+        converter.convert(to: output, error: &conversionError) { _, status in
+            if fed { status.pointee = .endOfStream; return nil }
+            fed = true
+            status.pointee = .haveData
+            return input
+        }
+        if let conversionError { throw conversionError }
+        guard output.frameLength > 0, let samples = output.floatChannelData?[0] else {
+            throw TapError("empty converted audio")
+        }
+        return Data(bytes: samples, count: Int(output.frameLength) * MemoryLayout<Float>.size)
     }
 
     private func tapFormat() throws -> AudioStreamBasicDescription {
