@@ -5,6 +5,15 @@
     <link>https://parakeet.lost.plus/appcast.xml</link>
     <language>en</language>
     <item>
+      <title>Version 2.0.9</title>
+      <pubDate>Sat, 26 Dec 2026 17:13:37 GMT</pubDate>
+      <sparkle:version>82</sparkle:version>
+      <sparkle:shortVersionString>2.0.9</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/LPFchan/Parakeet/releases/tag/v2.0.9</sparkle:fullReleaseNotesLink>
+      <enclosure url="https://github.com/LPFchan/parakeet/releases/download/v2.0.9/Parakeet.dmg" type="application/octet-stream" sparkle:edSignature="hXU4Wb/Qlcjdg18FieRhlNrl3iC9cl3sI0cCoG3+CpGqgmvohJlTbkIm6EeL4d8AOS3YiIk2GZXwF0DA7u+KBg==" length="12086555"/>
+    </item>
+    <item>
       <title>Version 2.0.8</title>
       <pubDate>Wed, 18 Nov 2026 15:18:10 GMT</pubDate>
       <sparkle:version>77</sparkle:version>
