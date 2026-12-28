@@ -527,103 +527,222 @@
     refreshSelection();
   }
 
-  // ---------- drag gestures: horizontal step-switch + vertical track reorder ----------
-
-  const stepHud = document.createElement("div");
-  stepHud.className = "step-hud";
-  stepHud.setAttribute("aria-hidden", "true");
-  document.body.append(stepHud);
+  // ---------- slot-machine wheel picker & vertical track reorder ----------
 
   let suppressClickUntil = 0;
 
-  function showStepHud(anchorRect, modelId, lockedOut) {
-    const dots = state.manifest.models.map((m) => {
-      const cls = m.id === modelId ? "on" : lockedOut.has(m.id) ? "taken" : "";
-      return `<i class="${cls}"></i>`;
-    }).join("");
-    stepHud.innerHTML = `<span class="step-hud-name">${nameHtml(modelId)}</span><span class="step-dots">${dots}</span>`;
-    const cx = clamp(anchorRect.left + anchorRect.width / 2, 130, window.innerWidth - 130);
-    const cy = Math.max(44, anchorRect.top - 10);
-    stepHud.style.left = `${cx}px`;
-    stepHud.style.top = `${cy}px`;
-    stepHud.classList.add("show");
-  }
+  // Slot-machine drum overlaid directly on top of a caption panel (Single or Compare A/B).
+  // Triggered by vertical mouse/trackpad scroll OR vertical click-and-drag; commits on release/settle.
+  function attachSlotWheel(panelEl, { slot, overlayHost, enabled = () => true }) {
+    const host = overlayHost || panelEl;
+    const overlay = document.createElement("div");
+    overlay.className = "wheel-overlay";
+    overlay.innerHTML = `<div class="wheel-drum"></div>`;
+    host.append(overlay);
+    const drum = overlay.querySelector(".wheel-drum");
 
-  function hideStepHud() {
-    stepHud.classList.remove("show");
-  }
+    let open = false;
+    let dragging = false;
+    let pos = 0;         // current rendered wheel position (fractional model index)
+    let target = 0;      // target wheel position
+    let vel = 0;         // spring velocity for smooth settle
+    let rafId = 0;
+    let settleTimer = 0;
+    let closeTimer = 0;
+    let items = [];      // [{ el, id }]
+    const ROW_STEP = 34; // vertical px between adjacent models on the drum
 
-  // Step a track horizontally through available models (discrete detents).
-  function stepCandidates(key) {
-    const curId = state.model[key] ?? key;
-    const otherShown = new Set(tracksShown().filter((id) => id !== curId));
-    const available = state.manifest.models.map((m) => m.id).filter((id) => id === curId || !otherShown.has(id));
-    // If all 9 models are already on the timeline, allow stepping through all 9 (swapping).
-    const pool = available.length > 1 ? available : state.manifest.models.map((m) => m.id);
-    return { curId, pool, lockedOut: available.length > 1 ? otherShown : new Set() };
-  }
+    function buildItems() {
+      const models = state.manifest.models;
+      drum.innerHTML = models.map((m, i) => {
+        const otherSlot = state.compare === "ab" && slotOf(m.id) && slotOf(m.id) !== slot ? slotOf(m.id) : null;
+        return `<div class="wheel-item" data-idx="${i}" data-id="${m.id}">
+          <span>${nameHtml(m.id)}</span>${otherSlot ? `<i class="slot ${otherSlot}">${otherSlot.toUpperCase()}</i>` : ""}
+        </div>`;
+      }).join("");
+      items = all(".wheel-item", drum).map((el) => ({ el, id: el.dataset.id }));
+    }
 
-  function startHorizontalStep(e, { key, visualEl, stepPx = 42, onBeforeStep }) {
-    if (e.button !== 0 || !state.manifest) return;
-    const startX = e.clientX, startY = e.clientY;
-    let active = false;
-    let activeKey = key;
-    let { curId, pool, lockedOut } = stepCandidates(activeKey);
-    let baseIdx = Math.max(0, pool.indexOf(curId));
-    let curIdx = baseIdx;
-    let originX = startX;
-
-    const onMove = (ev) => {
-      const dx = ev.clientX - startX, dy = ev.clientY - startY;
-      if (!active) {
-        if (Math.hypot(dx, dy) < 7) return;
-        if (Math.abs(dy) > Math.abs(dx)) { cleanup(); return; }
-        active = true;
-        originX = ev.clientX;
-        onBeforeStep?.();
-        visualEl.classList.add("dragging");
-        showStepHud(visualEl.getBoundingClientRect(), pool[curIdx], lockedOut);
+    function renderDrum() {
+      const nearest = clamp(Math.round(pos), 0, items.length - 1);
+      for (let i = 0; i < items.length; i++) {
+        const diff = i - pos;
+        const abs = Math.abs(diff);
+        // Compact perspective spacing so center is prominent and neighbors curve cleanly inward
+        const y = diff * ROW_STEP * (1 - Math.min(abs, 3) * 0.06);
+        const scale = abs < 1 ? 1 - 0.24 * abs : Math.max(0.64, 0.76 - 0.055 * (abs - 1));
+        const opacity = abs < 1 ? 1 - 0.56 * abs : Math.max(0.08, 0.44 - 0.16 * (abs - 1));
+        const el = items[i].el;
+        el.style.transform = `translate3d(0, ${y.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`;
+        el.style.opacity = opacity.toFixed(3);
+        el.classList.toggle("center", i === nearest);
       }
-      ev.preventDefault();
-      const rel = ev.clientX - originX;
-      const steps = Math.trunc(rel / stepPx);
-      const nextIdx = clamp(baseIdx + steps, 0, pool.length - 1);
-      if (nextIdx !== curIdx) {
-        const delta = nextIdx - curIdx;
-        const nextId = pool[nextIdx];
-        const prevKey = activeKey;
-        setModel(prevKey, nextId);
-        // For extra tracks, the key is the model id itself.
-        if (!(prevKey in state.model)) activeKey = nextId;
-        curIdx = nextIdx;
-        baseIdx = nextIdx;
-        originX += delta * stepPx;
-        showStepHud(visualEl.getBoundingClientRect(), nextId, lockedOut);
+    }
+
+    function stopAnim() {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    }
+
+    function openWheel() {
+      if (!state.manifest) return;
+      clearTimeout(settleTimer);
+      clearTimeout(closeTimer);
+      if (!open) {
+        open = true;
+        buildItems();
+        const curIdx = Math.max(0, state.manifest.models.findIndex((m) => m.id === state.model[slot]));
+        pos = curIdx;
+        target = curIdx;
+        vel = 0;
+        renderDrum();
+        host.classList.add("picking");
+        overlay.classList.add("open");
       }
-      // Tactile residual nudge (rubber-band past ends)
-      const rem = ev.clientX - originX;
-      const atEdge = (curIdx === 0 && rem < 0) || (curIdx === pool.length - 1 && rem > 0);
-      const nudge = clamp(rem * (atEdge ? 0.14 : 0.28), -18, 18);
-      visualEl.style.setProperty("--drag-x", `${nudge.toFixed(1)}px`);
-    };
+    }
 
-    const cleanup = () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      visualEl.classList.remove("dragging");
-      visualEl.style.removeProperty("--drag-x");
-      hideStepHud();
-    };
+    function commitAndClose() {
+      if (!open) return;
+      clearTimeout(settleTimer);
+      clearTimeout(closeTimer);
+      const maxIdx = Math.max(0, items.length - 1);
+      const snapped = clamp(Math.round(target), 0, maxIdx);
+      target = snapped;
 
-    const onEnd = () => {
-      if (active) suppressClickUntil = performance.now() + 260;
-      cleanup();
-    };
+      // Spring-animate cleanly to the exact integer detent, then select and fade out.
+      stopAnim();
+      let lastT = performance.now();
+      const stepSpring = (now) => {
+        const dt = Math.min(0.032, (now - lastT) / 1000);
+        lastT = now;
+        const force = (target - pos) * 420;
+        const damp = -vel * 38;
+        vel += (force + damp) * dt;
+        pos += vel * dt;
+        renderDrum();
+        if (Math.abs(target - pos) < 0.012 && Math.abs(vel) < 0.08) {
+          pos = target;
+          vel = 0;
+          renderDrum();
+          rafId = 0;
+          const picked = items[snapped]?.id;
+          if (picked) {
+            if (state.compare === "ab" && state.focus !== slot) state.focus = slot;
+            setModel(slot, picked);
+          }
+          closeTimer = setTimeout(() => {
+            open = false;
+            host.classList.remove("picking");
+            overlay.classList.remove("open");
+          }, 60);
+          return;
+        }
+        rafId = requestAnimationFrame(stepSpring);
+      };
+      rafId = requestAnimationFrame(stepSpring);
+    }
 
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
+    function animateFollow() {
+      stopAnim();
+      let lastT = performance.now();
+      const loop = (now) => {
+        const dt = Math.min(0.032, (now - lastT) / 1000);
+        lastT = now;
+        const k = dragging ? 380 : 220;
+        const c = dragging ? 34 : 24;
+        vel += ((target - pos) * k - vel * c) * dt;
+        pos += vel * dt;
+        renderDrum();
+        if (Math.abs(target - pos) < 0.002 && Math.abs(vel) < 0.01) {
+          pos = target;
+          vel = 0;
+          renderDrum();
+          rafId = 0;
+          return;
+        }
+        rafId = requestAnimationFrame(loop);
+      };
+      rafId = requestAnimationFrame(loop);
+    }
+
+    // 1) Trackpad / mouse wheel scrolling up and down on the panel
+    panelEl.addEventListener("wheel", (e) => {
+      if (!state.manifest || !enabled() || e.ctrlKey || e.metaKey) return;
+      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+      e.preventDefault();
+      openWheel();
+      const maxIdx = items.length - 1;
+      const stepDelta = e.deltaMode === 1 ? e.deltaY * 0.45 : e.deltaY / 46;
+      const raw = target + stepDelta;
+      // Soft rubber-band resistance beyond first/last model
+      if (raw < 0) target = raw * 0.35;
+      else if (raw > maxIdx) target = maxIdx + (raw - maxIdx) * 0.35;
+      else target = raw;
+      animateFollow();
+
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        if (!dragging) commitAndClose();
+      }, 340);
+    }, { passive: false });
+
+    // 2) Vertical click-and-drag up/down on the panel (release to select)
+    panelEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !state.manifest || !enabled()) return;
+      if (e.target.closest(".wheel-item")) return; // handled by direct click
+      const startX = e.clientX, startY = e.clientY;
+      let startPos = 0;
+      let started = false;
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX, dy = ev.clientY - startY;
+        if (!started) {
+          if (Math.hypot(dx, dy) < 6) return;
+          if (Math.abs(dx) > Math.abs(dy)) { cleanup(); return; }
+          started = true;
+          dragging = true;
+          openWheel();
+          startPos = pos;
+        }
+        ev.preventDefault();
+        const maxIdx = items.length - 1;
+        const raw = startPos - dy / 36;
+        if (raw < 0) target = raw * 0.3;
+        else if (raw > maxIdx) target = maxIdx + (raw - maxIdx) * 0.3;
+        else target = raw;
+        pos = target;
+        vel = 0;
+        renderDrum();
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+      };
+
+      const onUp = () => {
+        cleanup();
+        if (started) {
+          dragging = false;
+          suppressClickUntil = performance.now() + 260;
+          commitAndClose();
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    });
+
+    // Clicking an item directly while the wheel is open snaps and selects it.
+    overlay.addEventListener("click", (e) => {
+      const item = e.target.closest(".wheel-item");
+      if (!item || !open) return;
+      e.stopPropagation();
+      target = Number(item.dataset.idx);
+      suppressClickUntil = performance.now() + 260;
+      commitAndClose();
+    });
   }
 
   function startTrackHeaderDrag(e, rowEl) {
@@ -631,18 +750,12 @@
     const id = rowEl.dataset.model;
     if (!id) return;
     const shown = tracksShown();
+    if (shown.length <= 1) return;
     const fromIdx = shown.indexOf(id);
     if (fromIdx < 0) return;
 
     const startX = e.clientX, startY = e.clientY;
-    let axis = null; // "x" | "y"
-
-    // Horizontal step state
-    let hKey = slotOf(id) || id;
-    let hPool = [], hLocked = new Set(), hBase = 0, hCur = 0, hOriginX = startX;
-    const hStepPx = 34;
-
-    // Vertical reorder state
+    let active = false;
     const headerRows = all(".th", els.headers);
     const laneRows = all(".lane", els.tracks);
     const rowH = rowEl.getBoundingClientRect().height || 60;
@@ -665,71 +778,30 @@
 
     const onMove = (ev) => {
       const dx = ev.clientX - startX, dy = ev.clientY - startY;
-      if (!axis) {
+      if (!active) {
         if (Math.hypot(dx, dy) < 6) return;
-        const canReorder = shown.length > 1;
-        if (canReorder && Math.abs(dy) > Math.abs(dx)) {
-          axis = "y";
-          rowEl.classList.add("dragging-y");
-          laneRows[fromIdx]?.classList.add("dragging-y");
-        } else {
-          axis = "x";
-          const cand = stepCandidates(hKey);
-          hPool = cand.pool;
-          hLocked = cand.lockedOut;
-          hBase = Math.max(0, hPool.indexOf(cand.curId));
-          hCur = hBase;
-          hOriginX = ev.clientX;
-          if (hKey in state.model && state.focus !== hKey) state.focus = hKey;
-          rowEl.classList.add("dragging-x");
-          showStepHud(rowEl.getBoundingClientRect(), hPool[hCur], hLocked);
-        }
+        if (Math.abs(dx) > Math.abs(dy)) { cleanup(); return; }
+        active = true;
+        rowEl.classList.add("dragging-y");
+        laneRows[fromIdx]?.classList.add("dragging-y");
       }
       ev.preventDefault();
 
-      if (axis === "y") {
-        const clampedDy = clamp(dy, -fromIdx * rowH, (shown.length - 1 - fromIdx) * rowH);
-        rowEl.style.setProperty("--shift-y", `${clampedDy.toFixed(1)}px`);
-        laneRows[fromIdx]?.style.setProperty("--shift-y", `${clampedDy.toFixed(1)}px`);
-        const nextTarget = clamp(Math.round(fromIdx + clampedDy / rowH), 0, shown.length - 1);
-        if (nextTarget !== targetIdx) {
-          targetIdx = nextTarget;
-          updateSlotBadges(targetIdx);
-        }
-        for (let i = 0; i < headerRows.length; i++) {
-          if (i === fromIdx) continue;
-          let shift = 0;
-          if (fromIdx < targetIdx && i > fromIdx && i <= targetIdx) shift = -rowH;
-          else if (fromIdx > targetIdx && i >= targetIdx && i < fromIdx) shift = rowH;
-          headerRows[i].style.setProperty("--shift-y", shift ? `${shift}px` : "0px");
-          laneRows[i]?.style.setProperty("--shift-y", shift ? `${shift}px` : "0px");
-        }
-      } else {
-        // Horizontal model step scrub
-        const rel = ev.clientX - hOriginX;
-        const steps = Math.trunc(rel / hStepPx);
-        const nextIdx = clamp(hBase + steps, 0, hPool.length - 1);
-        if (nextIdx !== hCur) {
-          const delta = nextIdx - hCur;
-          const nextId = hPool[nextIdx];
-          const prevKey = hKey;
-          setModel(prevKey, nextId);
-          if (!(prevKey in state.model)) hKey = nextId;
-          hCur = nextIdx;
-          hBase = nextIdx;
-          hOriginX += delta * hStepPx;
-          // Re-acquire live DOM row after renderTracks
-          const liveRow = els.headers.querySelector(`[data-model="${nextId}"]`);
-          if (liveRow) {
-            liveRow.classList.add("dragging-x");
-            rowEl = liveRow;
-          }
-          showStepHud(rowEl.getBoundingClientRect(), nextId, hLocked);
-        }
-        const rem = ev.clientX - hOriginX;
-        const atEdge = (hCur === 0 && rem < 0) || (hCur === hPool.length - 1 && rem > 0);
-        const nudge = clamp(rem * (atEdge ? 0.14 : 0.28), -14, 14);
-        rowEl.style.setProperty("--drag-x", `${nudge.toFixed(1)}px`);
+      const clampedDy = clamp(dy, -fromIdx * rowH, (shown.length - 1 - fromIdx) * rowH);
+      rowEl.style.setProperty("--shift-y", `${clampedDy.toFixed(1)}px`);
+      laneRows[fromIdx]?.style.setProperty("--shift-y", `${clampedDy.toFixed(1)}px`);
+      const nextTarget = clamp(Math.round(fromIdx + clampedDy / rowH), 0, shown.length - 1);
+      if (nextTarget !== targetIdx) {
+        targetIdx = nextTarget;
+        updateSlotBadges(targetIdx);
+      }
+      for (let i = 0; i < headerRows.length; i++) {
+        if (i === fromIdx) continue;
+        let shift = 0;
+        if (fromIdx < targetIdx && i > fromIdx && i <= targetIdx) shift = -rowH;
+        else if (fromIdx > targetIdx && i >= targetIdx && i < fromIdx) shift = rowH;
+        headerRows[i].style.setProperty("--shift-y", shift ? `${shift}px` : "0px");
+        laneRows[i]?.style.setProperty("--shift-y", shift ? `${shift}px` : "0px");
       }
     };
 
@@ -738,23 +810,18 @@
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
       for (const el of headerRows) {
-        el.classList.remove("dragging-y", "dragging-x");
+        el.classList.remove("dragging-y");
         el.style.removeProperty("--shift-y");
-        el.style.removeProperty("--drag-x");
       }
       for (const el of laneRows) {
         el.classList.remove("dragging-y");
         el.style.removeProperty("--shift-y");
       }
-      rowEl.classList.remove("dragging-y", "dragging-x");
-      rowEl.style.removeProperty("--shift-y");
-      rowEl.style.removeProperty("--drag-x");
-      hideStepHud();
     };
 
     const onEnd = () => {
-      if (axis) suppressClickUntil = performance.now() + 260;
-      const didReorder = axis === "y" && targetIdx !== fromIdx;
+      if (active) suppressClickUntil = performance.now() + 260;
+      const didReorder = active && targetIdx !== fromIdx;
       const movedOrder = didReorder ? [...shown] : null;
       if (movedOrder) {
         const [moved] = movedOrder.splice(fromIdx, 1);
@@ -941,20 +1008,15 @@
       else openMenu(slotOf(id) || id, e.target.closest(".th").querySelector(".th-main"));
     });
 
-    // Horizontal drag on the Single caption box or Compare A/B cards snaps between models.
-    $("cap-single").addEventListener("pointerdown", (e) => {
-      startHorizontalStep(e, { key: "a", visualEl: e.currentTarget, stepPx: 44 });
+    // Slot-machine wheel morphs the single caption panel itself in Single mode, and each A/B card in Compare mode.
+    const frameEl = document.querySelector(".frame");
+    attachSlotWheel(frameEl, {
+      slot: "a",
+      overlayHost: $("cap-single"),
+      enabled: () => state.compare === "single",
     });
     for (const cmp of all(".cmp")) {
-      cmp.addEventListener("pointerdown", (e) => {
-        const slot = cmp.dataset.slot;
-        startHorizontalStep(e, {
-          key: slot,
-          visualEl: cmp,
-          stepPx: 44,
-          onBeforeStep: () => { if (state.focus !== slot) state.focus = slot; },
-        });
-      });
+      attachSlotWheel(cmp, { slot: cmp.dataset.slot });
     }
     click("btn-tracks", (e) => openMenu("tracks", e.currentTarget));
     els.menu.addEventListener("beforetoggle", (e) => {
@@ -1006,7 +1068,10 @@
     };
     els.video.addEventListener("play", playState);
     els.video.addEventListener("pause", playState);
-    els.video.addEventListener("click", togglePlay);
+    els.video.addEventListener("click", () => {
+      if (performance.now() < suppressClickUntil) return;
+      togglePlay();
+    });
 
     for (const b of all("button[data-lang]")) b.addEventListener("click", () => setLang(b.dataset.lang));
     for (const b of all("button[data-compare]")) b.addEventListener("click", () => setCompare(b.dataset.compare));
