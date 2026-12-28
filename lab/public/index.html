@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Parakeet Lab</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="shell details" id="shell" data-compare="single">
+    <header class="topbar">
+      <div class="top-left">
+        <h1>Parakeet Lab</h1>
+        <span id="clip-meta" class="clip-meta" role="status">Loading…</span>
+      </div>
+      <div class="top-right">
+        <div class="seg" role="group" aria-label="Caption language">
+          <button data-lang="both" aria-pressed="true">EN + KO</button>
+          <button data-lang="en" aria-pressed="false">EN</button>
+          <button data-lang="ko" aria-pressed="false">KO</button>
+        </div>
+        <div class="seg" role="group" aria-label="View">
+          <button data-compare="single" aria-pressed="true">Single</button>
+          <button data-compare="ab" aria-pressed="false">Compare</button>
+        </div>
+        <div class="top-icons">
+          <button id="btn-details" class="ibtn toggle" aria-expanded="true" aria-controls="inspector" title="Details (I)" aria-label="Details">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+          </button>
+          <a id="sign-out" class="ibtn" href="/_auth/logout" title="Sign out" aria-label="Sign out">
+            <svg viewBox="0 0 24 24"><path d="m16 17 5-5-5-5M21 12H9M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></svg>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main class="stage">
+      <section class="viewer" aria-label="Video">
+        <div class="screen">
+          <div class="frame">
+            <video id="video" preload="auto" playsinline src="/media/skydive-clip.mp4"></video>
+            <div class="caption overlay" id="cap-single" hidden>
+              <div class="cap-line ko" lang="ko"><div class="cap-inner"></div></div>
+              <div class="cap-line en"><div class="cap-inner"></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="strip" id="strip">
+          <div class="strip-in">
+            <div class="cmp" data-slot="a">
+              <button class="cmp-head"><i class="slot a">A</i><span class="cmp-name"></span><span class="cmp-pass"></span></button>
+              <div class="caption" id="cap-a">
+                <div class="cap-line ko" lang="ko"><div class="cap-inner"></div></div>
+                <div class="cap-line en"><div class="cap-inner"></div></div>
+              </div>
+            </div>
+            <div class="cmp" data-slot="b">
+              <button class="cmp-head"><i class="slot b">B</i><span class="cmp-name"></span><span class="cmp-pass"></span></button>
+              <div class="caption" id="cap-b">
+                <div class="cap-line ko" lang="ko"><div class="cap-inner"></div></div>
+                <div class="cap-line en"><div class="cap-inner"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="inspector" id="inspector" aria-label="Details">
+        <div class="insp-in">
+          <div class="summary" id="summary"></div>
+          <div class="readout" id="readout"></div>
+          <div class="tabs" role="tablist">
+            <button data-tab="events" role="tab" aria-selected="true" aria-controls="insp-events">Events</button>
+            <button data-tab="transcript" role="tab" aria-selected="false" aria-controls="insp-transcript">Transcript</button>
+          </div>
+          <div class="insp-body" id="insp-events" role="tabpanel"></div>
+          <div class="insp-body" id="insp-transcript" role="tabpanel" hidden></div>
+        </div>
+      </aside>
+    </main>
+
+    <section class="transport" aria-label="Transport">
+      <div class="tr-left">
+        <span class="timecode" title="← → step 0.1 s"><b id="timecode">00:00.000</b><span id="duration"></span></span>
+      </div>
+      <div class="tr-mid">
+        <button id="btn-back5" class="ibtn" title="Back 5 s (J)" aria-label="Back 5 seconds">
+          <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M14 9h-3.4l-.4 3.1c2-.9 4 .1 4 1.9s-2.2 2.5-4.2 1.5" stroke-width="1.6"/></svg>
+        </button>
+        <button id="btn-play" class="ibtn play" title="Play (Space)" aria-label="Play">
+          <svg id="icon-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z" fill="currentColor"/></svg>
+          <svg id="icon-pause" viewBox="0 0 24 24" hidden><path d="M8 5v14M16 5v14" stroke-width="3.5"/></svg>
+        </button>
+        <button id="btn-fwd5" class="ibtn" title="Forward 5 s (L)" aria-label="Forward 5 seconds">
+          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M14 9h-3.4l-.4 3.1c2-.9 4 .1 4 1.9s-2.2 2.5-4.2 1.5" stroke-width="1.6"/></svg>
+        </button>
+        <select id="speed-select" class="speed" aria-label="Playback speed" title="Playback speed">
+          <option value="0.5">0.5×</option>
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+      </div>
+      <div class="tr-right">
+        <div class="flk-nav">
+          <button id="btn-prev-flicker" class="ibtn" title="Previous flicker ([)" aria-label="Previous flicker">
+            <svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <span class="flk-pos"><i class="dot"></i><span id="flk-count"></span></span>
+          <button id="btn-next-flicker" class="ibtn" title="Next flicker (])" aria-label="Next flicker">
+            <svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
+        </div>
+        <button id="btn-follow" class="ibtn toggle" aria-pressed="true" title="Follow playhead" aria-label="Follow playhead">
+          <svg viewBox="0 0 24 24"><path d="M17 12H3M11 18l6-6-6-6M21 5v14"/></svg>
+        </button>
+        <div class="zoom">
+          <input id="zoom-slider" type="range" min="0" max="100" step="0.5" aria-label="Timeline zoom" title="Zoom (⌘ + scroll)">
+          <button id="btn-fit" class="ibtn" title="Fit timeline (Z)" aria-label="Fit timeline">
+            <svg viewBox="0 0 24 24"><path d="M3 5v14M21 5v14M7 12h10M10 9l-3 3 3 3M14 9l3 3-3 3"/></svg>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="timeline" aria-label="Timeline">
+      <div class="tl-headers">
+        <div class="tl-corner">
+          <button id="btn-tracks" class="add" aria-haspopup="menu" title="Add or remove tracks">
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add track
+          </button>
+        </div>
+        <div class="tl-header-list" id="tl-header-list"></div>
+      </div>
+      <div class="tl-scroll" id="tl-scroll">
+        <div class="tl-content" id="tl-content">
+          <canvas class="tl-ruler" id="ruler-canvas"></canvas>
+          <canvas class="tl-wave" id="wave-canvas"></canvas>
+          <div id="tl-tracks"></div>
+          <div class="playhead" id="playhead"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="menu" id="menu" role="menu" popover></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

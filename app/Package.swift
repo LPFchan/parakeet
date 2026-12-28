@@ -29,6 +29,13 @@ let package = Package(
             // Sparkle.framework is copied into Contents/Frameworks by scripts/build-app.sh.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
+        .executableTarget(
+            name: "ParakeetAudition",
+            dependencies: [
+                "ParakeetCore",
+            ],
+            path: "Sources/ParakeetAudition"
+        ),
         .testTarget(
             name: "ParakeetTests",
             dependencies: ["ParakeetCore"],

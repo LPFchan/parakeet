@@ -1,4 +1,7 @@
 .venv/
 build/
 app/.build/
+lab/node_modules/
+lab/.wrangler/
+.tmp_commit_msg_*
 .DS_Store

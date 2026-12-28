@@ -2,7 +2,7 @@
 
 ## Snapshot
 
-- Last updated: 2026-12-11
+- Last updated: 2026-12-28
 - Overall posture: `active`
 - Current focus: Evaluating single-pass speech translation (`v014` `Qwen3-ASR` + `Qwen3-14B` probability distillation) and multimodal vision grafting (`RSH-20261208-001`) before deciding what ships next.
 - Highest-priority blocker: None.
@@ -24,6 +24,9 @@ Parakeet `v2.0.8` is shipped on `main` using Nemotron 3.5 ASR (Core ML) + Apple 
 
 ## Recent Changes To Project Reality
 
+- 2026-12-28:
+  - Change: Built and deployed admin-only STT audition timeline at `parakeet-lab.lost.plus` (`lab/`, `ParakeetAudition`, `StdioEngine`, `scripts/audition/audition_worker.py`) with 1× real-time captures on `yeowoolmac` (M4 Pro 24GB) + Apple Translation (`en→ko`) across 9 models (Nemotron 3.5 prod, stock Qwen3-ASR 0.6B/1.7B, single-pass `v014-0.6b-q14kd` & `v014-1.7B`, Cohere Transcribe 2 Nano/2B, OpenRouter MAI-Transcribe 2/2.5).
+  - Why it matters: Lets the operator directly audition streaming vs rolling word flicker, real-time latency, and single-pass vs Apple Translation Korean side by side before picking what ships next.
 - 2026-12-11:
   - Change: Adopted `LPFchan/repo-template` (`v2.0.11`), seeded `RSH-20261208-001`, and pushed experimental Swift single-pass branch `pt/qwen-steer-only`.
   - Why it matters: Gives Parakeet a durable home for research findings, decisions, and commit provenance before starting the next thread.

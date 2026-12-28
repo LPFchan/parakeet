@@ -4,7 +4,7 @@
 - Canonical repo: `LPFchan/parakeet`
 - Project id: `parakeet`
 - Operator: yeowool (`LPFchan`)
-- Last updated: 2026-12-11
+- Last updated: 2026-12-28
 
 ## Project Thesis
 
@@ -28,4 +28,5 @@ On-device live captions and screen translation for macOS (Apple silicon, macOS 1
 - `app/` — macOS SwiftUI / AppKit application (`Parakeet`).
 - `scripts/` — build/release helpers (`build-app.sh`) and repo-template contract scripts.
 - `docs/` — GitHub Pages landing site (`parakeet.lost.plus`) and Sparkle `appcast.xml`.
+- `lab/` — Admin-only real-time STT audition timeline Cloudflare Worker (`parakeet-lab.lost.plus`, behind Common Auth, media & traces in R2 `parakeet-lab-media`).
 - `records/` — canonical project truth, research memos, and decisions.
