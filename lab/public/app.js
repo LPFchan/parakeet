@@ -3,6 +3,7 @@
   const all = (sel, root = document) => [...root.querySelectorAll(sel)];
 
   const ZOOM_MIN = 4, ZOOM_MAX = 240; // px per second
+  const STORAGE_KEY = "parakeet-lab:state:v1";
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const css = getComputedStyle(document.documentElement);
   const spring = css.getPropertyValue("--spring");
@@ -489,10 +490,53 @@
     drawCanvases();
   }
 
+  let saveTimer = 0;
+  let lastSavedPlayAt = 0;
+  let readyToSave = false;
+
+  function loadSavedState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+  }
+
+  function saveStateNow() {
+    if (!readyToSave || !state.manifest) return;
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        a: state.model.a,
+        b: state.model.b,
+        extra: state.extra,
+        focus: state.focus,
+        lang: state.lang,
+        compare: state.compare,
+        tab: state.tab,
+        details: els.shell.classList.contains("details"),
+        pxPerSec: Number(state.pxPerSec.toFixed(2)),
+        follow: state.follow,
+        speed: els.video.playbackRate || 1,
+        t: Math.round(state.currentMs),
+      }));
+    } catch {}
+  }
+
+  function scheduleSave() {
+    if (!readyToSave) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveStateNow, 180);
+  }
+
+  const wheelSyncers = [];
+
   function refreshSelection() {
     renderTracks();
     renderInspector();
     updateStage();
+    for (const sync of wheelSyncers) sync();
+    scheduleSave();
   }
 
   // Puts a model on a track (slot "a"/"b", or an added track's model id); one already on another track trades places.
@@ -531,9 +575,10 @@
 
   let suppressClickUntil = 0;
 
-  // Slot-machine drum overlaid directly on top of a caption panel (Single or Compare A/B).
-  // Triggered by vertical mouse/trackpad scroll OR vertical click-and-drag; commits on release/settle.
-  function attachSlotWheel(panelEl, { slot, overlayHost, enabled = () => true }) {
+  // Slot-machine drum powered by a native scroll-snap container so macOS trackpad
+  // gesture phases (NSScrollWheel / kPhaseEnded -> scrollend) keep the wheel open
+  // while fingers rest on the trackpad and commit naturally on release + settle.
+  function attachSlotWheel(panelEl, { slot, overlayHost, onTap, enabled = () => true }) {
     const host = overlayHost || panelEl;
     const overlay = document.createElement("div");
     overlay.className = "wheel-overlay";
@@ -541,16 +586,25 @@
     host.append(overlay);
     const drum = overlay.querySelector(".wheel-drum");
 
+    const scroller = document.createElement("div");
+    scroller.className = "wheel-scroller";
+    panelEl.append(scroller);
+
     let open = false;
     let dragging = false;
-    let pos = 0;         // current rendered wheel position (fractional model index)
-    let target = 0;      // target wheel position
-    let vel = 0;         // spring velocity for smooth settle
-    let rafId = 0;
-    let settleTimer = 0;
+    let pos = 0;         // fractional model index synced to scroller.scrollTop / ROW_STEP
+    let syncedTop = 0;   // expected scrollTop when closed (filters programmatic scroll syncs)
+    let fallbackTimer = 0;
     let closeTimer = 0;
     let items = [];      // [{ el, id }]
-    const ROW_STEP = 34; // vertical px between adjacent models on the drum
+    const ROW_STEP = 34; // exact height of each .wheel-stop
+    const hasScrollEnd = "onscrollend" in window;
+
+    function buildScroller() {
+      if (!state.manifest) return;
+      const n = state.manifest.models.length;
+      scroller.innerHTML = `${`<div class="wheel-stop"></div>`.repeat(n)}<div class="wheel-tail"></div>`;
+    }
 
     function buildItems() {
       const models = state.manifest.models;
@@ -568,7 +622,6 @@
       for (let i = 0; i < items.length; i++) {
         const diff = i - pos;
         const abs = Math.abs(diff);
-        // Compact perspective spacing so center is prominent and neighbors curve cleanly inward
         const y = diff * ROW_STEP * (1 - Math.min(abs, 3) * 0.06);
         const scale = abs < 1 ? 1 - 0.24 * abs : Math.max(0.64, 0.76 - 0.055 * (abs - 1));
         const opacity = abs < 1 ? 1 - 0.56 * abs : Math.max(0.08, 0.44 - 0.16 * (abs - 1));
@@ -579,118 +632,84 @@
       }
     }
 
-    function stopAnim() {
-      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    function syncPosition() {
+      if (!state.manifest || open || dragging) return;
+      if (!scroller.childElementCount) buildScroller();
+      const curIdx = Math.max(0, state.manifest.models.findIndex((m) => m.id === state.model[slot]));
+      const targetTop = curIdx * ROW_STEP;
+      syncedTop = targetTop;
+      pos = curIdx;
+      if (Math.abs(scroller.scrollTop - targetTop) >= 0.5) {
+        scroller.style.scrollSnapType = "none";
+        scroller.scrollTop = targetTop;
+        requestAnimationFrame(() => { if (!dragging) scroller.style.scrollSnapType = "y mandatory"; });
+      }
     }
+    wheelSyncers.push(syncPosition);
 
     function openWheel() {
       if (!state.manifest) return;
-      clearTimeout(settleTimer);
       clearTimeout(closeTimer);
+      clearTimeout(fallbackTimer);
       if (!open) {
         open = true;
         buildItems();
-        const curIdx = Math.max(0, state.manifest.models.findIndex((m) => m.id === state.model[slot]));
-        pos = curIdx;
-        target = curIdx;
-        vel = 0;
+        pos = scroller.scrollTop / ROW_STEP;
         renderDrum();
         host.classList.add("picking");
         overlay.classList.add("open");
       }
     }
 
-    function commitAndClose() {
+    function finishPick(snappedIdx) {
       if (!open) return;
-      clearTimeout(settleTimer);
       clearTimeout(closeTimer);
+      clearTimeout(fallbackTimer);
       const maxIdx = Math.max(0, items.length - 1);
-      const snapped = clamp(Math.round(target), 0, maxIdx);
-      target = snapped;
-
-      // Spring-animate cleanly to the exact integer detent, then select and fade out.
-      stopAnim();
-      let lastT = performance.now();
-      const stepSpring = (now) => {
-        const dt = Math.min(0.032, (now - lastT) / 1000);
-        lastT = now;
-        const force = (target - pos) * 420;
-        const damp = -vel * 38;
-        vel += (force + damp) * dt;
-        pos += vel * dt;
-        renderDrum();
-        if (Math.abs(target - pos) < 0.012 && Math.abs(vel) < 0.08) {
-          pos = target;
-          vel = 0;
-          renderDrum();
-          rafId = 0;
-          const picked = items[snapped]?.id;
-          if (picked) {
-            if (state.compare === "ab" && state.focus !== slot) state.focus = slot;
-            setModel(slot, picked);
-          }
-          closeTimer = setTimeout(() => {
-            open = false;
-            host.classList.remove("picking");
-            overlay.classList.remove("open");
-          }, 60);
-          return;
-        }
-        rafId = requestAnimationFrame(stepSpring);
-      };
-      rafId = requestAnimationFrame(stepSpring);
+      const idx = clamp(snappedIdx, 0, maxIdx);
+      pos = idx;
+      renderDrum();
+      const picked = items[idx]?.id;
+      syncedTop = idx * ROW_STEP;
+      if (picked) {
+        if (state.compare === "ab" && state.focus !== slot) state.focus = slot;
+        setModel(slot, picked);
+      }
+      closeTimer = setTimeout(() => {
+        open = false;
+        host.classList.remove("picking");
+        overlay.classList.remove("open");
+        syncPosition();
+      }, 60);
     }
 
-    function animateFollow() {
-      stopAnim();
-      let lastT = performance.now();
-      const loop = (now) => {
-        const dt = Math.min(0.032, (now - lastT) / 1000);
-        lastT = now;
-        const k = dragging ? 380 : 220;
-        const c = dragging ? 34 : 24;
-        vel += ((target - pos) * k - vel * c) * dt;
-        pos += vel * dt;
-        renderDrum();
-        if (Math.abs(target - pos) < 0.002 && Math.abs(vel) < 0.01) {
-          pos = target;
-          vel = 0;
-          renderDrum();
-          rafId = 0;
-          return;
-        }
-        rafId = requestAnimationFrame(loop);
-      };
-      rafId = requestAnimationFrame(loop);
-    }
-
-    // 1) Trackpad / mouse wheel scrolling up and down on the panel
-    panelEl.addEventListener("wheel", (e) => {
-      if (!state.manifest || !enabled() || e.ctrlKey || e.metaKey) return;
-      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
-      e.preventDefault();
+    // 1) Native scroll & scrollend (trackpad two-finger scroll + mouse wheel)
+    scroller.addEventListener("scroll", () => {
+      if (!state.manifest || !enabled() || dragging) return;
+      if (!open && Math.abs(scroller.scrollTop - syncedTop) < 1) return;
       openWheel();
-      const maxIdx = items.length - 1;
-      const stepDelta = e.deltaMode === 1 ? e.deltaY * 0.45 : e.deltaY / 46;
-      const raw = target + stepDelta;
-      // Soft rubber-band resistance beyond first/last model
-      if (raw < 0) target = raw * 0.35;
-      else if (raw > maxIdx) target = maxIdx + (raw - maxIdx) * 0.35;
-      else target = raw;
-      animateFollow();
+      pos = scroller.scrollTop / ROW_STEP;
+      renderDrum();
+      if (!hasScrollEnd) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = setTimeout(() => {
+          if (open && !dragging) finishPick(Math.round(scroller.scrollTop / ROW_STEP));
+        }, 350);
+      }
+    }, { passive: true });
 
-      clearTimeout(settleTimer);
-      settleTimer = setTimeout(() => {
-        if (!dragging) commitAndClose();
-      }, 340);
-    }, { passive: false });
+    if (hasScrollEnd) {
+      scroller.addEventListener("scrollend", () => {
+        if (!open || dragging) return;
+        finishPick(Math.round(scroller.scrollTop / ROW_STEP));
+      });
+    }
 
-    // 2) Vertical click-and-drag up/down on the panel (release to select)
-    panelEl.addEventListener("pointerdown", (e) => {
+    // 2) Vertical click-and-drag up/down on the panel (commits immediately on release)
+    scroller.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || !state.manifest || !enabled()) return;
-      if (e.target.closest(".wheel-item")) return; // handled by direct click
       const startX = e.clientX, startY = e.clientY;
-      let startPos = 0;
+      let startTop = 0;
       let started = false;
 
       const onMove = (ev) => {
@@ -700,17 +719,15 @@
           if (Math.abs(dx) > Math.abs(dy)) { cleanup(); return; }
           started = true;
           dragging = true;
+          scroller.style.scrollSnapType = "none";
           openWheel();
-          startPos = pos;
+          startTop = scroller.scrollTop;
         }
         ev.preventDefault();
-        const maxIdx = items.length - 1;
-        const raw = startPos - dy / 36;
-        if (raw < 0) target = raw * 0.3;
-        else if (raw > maxIdx) target = maxIdx + (raw - maxIdx) * 0.3;
-        else target = raw;
-        pos = target;
-        vel = 0;
+        const maxTop = (items.length - 1) * ROW_STEP;
+        const nextTop = clamp(startTop - dy, 0, maxTop);
+        scroller.scrollTop = nextTop;
+        pos = nextTop / ROW_STEP;
         renderDrum();
       };
 
@@ -725,7 +742,10 @@
         if (started) {
           dragging = false;
           suppressClickUntil = performance.now() + 260;
-          commitAndClose();
+          const idx = clamp(Math.round(pos), 0, items.length - 1);
+          scroller.scrollTop = idx * ROW_STEP;
+          scroller.style.scrollSnapType = "y mandatory";
+          finishPick(idx);
         }
       };
 
@@ -734,15 +754,21 @@
       window.addEventListener("pointercancel", onUp);
     });
 
-    // Clicking an item directly while the wheel is open snaps and selects it.
-    overlay.addEventListener("click", (e) => {
-      const item = e.target.closest(".wheel-item");
-      if (!item || !open) return;
-      e.stopPropagation();
-      target = Number(item.dataset.idx);
-      suppressClickUntil = performance.now() + 260;
-      commitAndClose();
+    scroller.addEventListener("click", (e) => {
+      if (performance.now() < suppressClickUntil) return;
+      if (open) {
+        // Click while wheel is open selects the clicked row (or center) immediately.
+        const r = host.getBoundingClientRect();
+        const offsetRows = Math.round((e.clientY - (r.top + r.height / 2)) / ROW_STEP);
+        const idx = clamp(Math.round(pos) + offsetRows, 0, items.length - 1);
+        scroller.scrollTop = idx * ROW_STEP;
+        finishPick(idx);
+        return;
+      }
+      onTap?.();
     });
+
+    syncPosition();
   }
 
   function startTrackHeaderDrag(e, rowEl) {
@@ -884,6 +910,7 @@
     renderTracks();
     renderInspector();
     updateStage();
+    scheduleSave();
   }
 
   // ---------- transport ----------
@@ -892,6 +919,7 @@
     state.currentMs = clamp(ms, 0, state.durationMs);
     if (Math.abs(els.video.currentTime * 1000 - state.currentMs) > 15) els.video.currentTime = state.currentMs / 1000;
     updateStage();
+    scheduleSave();
   }
 
   function reveal(ms) {
@@ -942,6 +970,7 @@
     layoutTracks();
     els.scroll.scrollLeft = sec * state.pxPerSec - x;
     updateStage();
+    scheduleSave();
   }
 
   function fitZoom() {
@@ -953,6 +982,8 @@
     if (!els.video.paused && !state.scrubbing) {
       state.currentMs = Math.round(els.video.currentTime * 1000);
       updateStage();
+      const now = performance.now();
+      if (now - lastSavedPlayAt > 1500) { lastSavedPlayAt = now; saveStateNow(); }
     }
     requestAnimationFrame(tick);
   }
@@ -960,6 +991,7 @@
   function toggleDetails() {
     const open = els.shell.classList.toggle("details");
     $("btn-details").setAttribute("aria-expanded", String(open));
+    scheduleSave();
   }
 
   function wireControls() {
@@ -973,12 +1005,14 @@
     click("btn-follow", (e) => {
       state.follow = !state.follow;
       e.currentTarget.setAttribute("aria-pressed", String(state.follow));
+      scheduleSave();
     });
     click("btn-details", toggleDetails);
 
     $("speed-select").addEventListener("change", (e) => {
       els.video.playbackRate = Number(e.target.value);
       e.target.blur();
+      scheduleSave();
     });
     els.zoom.addEventListener("input", () => setZoom(ZOOM_MIN * (ZOOM_MAX / ZOOM_MIN) ** (els.zoom.value / 100)));
 
@@ -1013,6 +1047,7 @@
     attachSlotWheel(frameEl, {
       slot: "a",
       overlayHost: $("cap-single"),
+      onTap: togglePlay,
       enabled: () => state.compare === "single",
     });
     for (const cmp of all(".cmp")) {
@@ -1067,7 +1102,9 @@
       $("btn-play").setAttribute("aria-label", paused ? "Play" : "Pause");
     };
     els.video.addEventListener("play", playState);
-    els.video.addEventListener("pause", playState);
+    els.video.addEventListener("pause", () => { playState(); saveStateNow(); });
+    window.addEventListener("pagehide", saveStateNow);
+    window.addEventListener("beforeunload", saveStateNow);
     els.video.addEventListener("click", () => {
       if (performance.now() < suppressClickUntil) return;
       togglePlay();
@@ -1083,6 +1120,7 @@
       current?.classList.remove("current");
       current = null;
       highlightCurrent();
+      scheduleSave();
     });
 
     // Clicking a button leaves the keyboard with the transport shortcuts.
@@ -1133,23 +1171,52 @@
     $("duration").textContent = fmtTime(state.durationMs);
 
     const q = new URLSearchParams(location.search);
-    const known = (id) => (state.traces.has(id) ? id : null);
-    state.model.a = known(q.get("a")) || manifest.models[0].id;
-    state.model.b = known(q.get("b")) || (manifest.models[4] || manifest.models[1]).id;
-    state.pxPerSec = clamp(Number(q.get("zoom")) || 44, ZOOM_MIN, ZOOM_MAX);
-    wireControls();
-    if (window.innerWidth <= 960) {
-      els.shell.classList.remove("details");
-      $("btn-details").setAttribute("aria-expanded", "false");
+    const saved = loadSavedState();
+    const known = (id) => (id && state.traces.has(id) ? id : null);
+    state.model.a = known(q.get("a")) || known(saved.a) || manifest.models[0].id;
+    state.model.b = known(q.get("b")) || known(saved.b) || (manifest.models[4] || manifest.models[1]).id;
+    if (Array.isArray(saved.extra)) {
+      state.extra = [...new Set(saved.extra.map(known).filter((id) => id && id !== state.model.a && id !== state.model.b))];
     }
-    setLang(["both", "en", "ko"].includes(q.get("lang")) ? q.get("lang") : "both");
-    setCompare(q.get("compare") === "ab" ? "ab" : "single");
+    const rawZoom = q.has("zoom") ? Number(q.get("zoom")) : Number(saved.pxPerSec);
+    state.pxPerSec = clamp(rawZoom || 44, ZOOM_MIN, ZOOM_MAX);
+    if (typeof saved.follow === "boolean") state.follow = saved.follow;
 
-    const t = Number(q.get("t"));
+    wireControls();
+    $("btn-follow").setAttribute("aria-pressed", String(state.follow));
+
+    const speedSel = $("speed-select");
+    const savedSpeed = Number(saved.speed);
+    if (savedSpeed && [...speedSel.options].some((o) => Number(o.value) === savedSpeed)) {
+      speedSel.value = String(savedSpeed);
+      els.video.playbackRate = savedSpeed;
+    }
+
+    const wantDetails = typeof saved.details === "boolean" ? saved.details : window.innerWidth > 960;
+    els.shell.classList.toggle("details", wantDetails);
+    $("btn-details").setAttribute("aria-expanded", String(wantDetails));
+
+    const tab = ["events", "transcript"].includes(saved.tab) ? saved.tab : "events";
+    state.tab = tab;
+    for (const t of all("button[data-tab]")) t.setAttribute("aria-selected", String(t.dataset.tab === tab));
+    els.events.hidden = tab !== "events";
+    els.transcript.hidden = tab !== "transcript";
+
+    const langParam = q.get("lang") || saved.lang;
+    setLang(["both", "en", "ko"].includes(langParam) ? langParam : "both");
+    const compareParam = q.get("compare") || saved.compare;
+    setCompare(compareParam === "ab" ? "ab" : "single");
+    if (state.compare === "ab" && saved.focus === "b") {
+      state.focus = "b";
+      refreshSelection();
+    }
+
+    const t = q.has("t") ? Number(q.get("t")) : Number(saved.t);
     if (t > 0) {
       seekTo(t);
       els.scroll.scrollLeft = (t / 1000) * state.pxPerSec - els.scroll.clientWidth * 0.25;
     }
+    readyToSave = true;
     requestAnimationFrame(tick);
   }
 
