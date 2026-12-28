@@ -146,30 +146,113 @@ class Backend:
 
 
 class QwenMLXBackend(Backend):
-    def __init__(self, model_path: str, language: Optional[str]) -> None:
+    def __init__(self, model_path: str, language: Optional[str], speculative: bool = False) -> None:
         self.model_path = model_path
         self.language = language
+        self.speculative = speculative
         self.model = None
+        self._eos_ids: set[int] = set()
 
     def load(self) -> None:
         import mlx.core as mx
         from mlx_audio.stt.utils import load_model
 
-        log(f"loading Qwen MLX: {self.model_path} (language={self.language})")
+        log(f"loading Qwen MLX: {self.model_path} (language={self.language}, spec={self.speculative})")
         self.model = load_model(self.model_path)
+        self._eos_ids = set(self.model._eos_token_ids())
         # Warmup pass so Metal shaders compile before real-time clock starts
-        _ = self.transcribe(np.zeros(SR, dtype=np.float32), max_tokens=16)
+        _ = self.transcribe_tokens(np.zeros(SR, dtype=np.float32), max_tokens=16)
         mx.clear_cache()
 
+    def decode_tokens(self, tokens: list[int]) -> str:
+        if not tokens:
+            return ""
+        return strip_qwen_prefix(self.model._tokenizer.decode(tokens, skip_special_tokens=True))
+
+    def transcribe_tokens(
+        self,
+        audio: np.ndarray,
+        max_tokens: int,
+        forced_prefix: Optional[list[int]] = None,
+        draft_tokens: Optional[list[int]] = None,
+    ) -> tuple[str, list[int]]:
+        """Greedy decode with optional forced prefix tokens and rolling speculative verification."""
+        if not self.speculative and not forced_prefix:
+            res = self.model.generate(
+                audio,
+                language=self.language,
+                temperature=0.0,
+                max_tokens=max_tokens,
+                verbose=False,
+            )
+            txt = strip_qwen_prefix(getattr(res, "text", str(res)))
+            return txt, []
+
+        import mlx.core as mx
+
+        forced = [t for t in (forced_prefix or []) if t not in self._eos_ids]
+        budget = max(1, max_tokens)
+        draft = []
+        if self.speculative and draft_tokens:
+            draft = [t for t in draft_tokens if t not in self._eos_ids][: max(0, budget - 1)]
+
+        feats, fmask, n_aud = self.model._preprocess_audio(audio)
+        input_ids = self.model._build_prompt(n_aud, self.language, None)
+        aud_feat = self.model.get_audio_features(feats, fmask)
+        prompt_embeds = self.model._build_inputs_embeds(input_ids, aud_feat)
+        prompt_len = prompt_embeds.shape[1]
+
+        cache = self.model.make_cache()
+        prefix_all = forced + draft
+        if prefix_all:
+            pref_arr = mx.array([prefix_all], dtype=mx.int32)
+            pref_embeds = self.model.model.embed_tokens(pref_arr)
+            full_embeds = mx.concatenate([prompt_embeds, pref_embeds], axis=1)
+            logits = self.model(None, input_embeddings=full_embeds, cache=cache)
+            check_start = prompt_len + len(forced) - 1
+            preds = mx.argmax(logits[0, check_start:, :], axis=-1).tolist()
+
+            accepted: list[int] = []
+            next_tok: Optional[int] = None
+            for i, d_tok in enumerate(draft):
+                p_tok = preds[i]
+                if p_tok == d_tok:
+                    accepted.append(p_tok)
+                    if p_tok in self._eos_ids:
+                        next_tok = None
+                        break
+                else:
+                    next_tok = p_tok
+                    break
+            else:
+                next_tok = preds[len(draft)]
+
+            trim_n = len(draft) - len(accepted)
+            if trim_n > 0:
+                for c in cache:
+                    c.trim(trim_n)
+            tail = accepted
+        else:
+            logits = self.model(None, input_embeddings=prompt_embeds, cache=cache)
+            next_tok = int(mx.argmax(logits[0, -1, :]).item())
+            tail = []
+
+        if next_tok is not None and next_tok not in self._eos_ids:
+            tail.append(next_tok)
+            cur = next_tok
+            while len(tail) < budget:
+                logits = self.model(mx.array([[cur]], dtype=mx.int32), cache=cache)
+                cur = int(mx.argmax(logits[0, -1, :]).item())
+                if cur in self._eos_ids:
+                    break
+                tail.append(cur)
+
+        mx.clear_cache()
+        return self.decode_tokens(tail), tail
+
     def transcribe(self, audio: np.ndarray, max_tokens: int) -> str:
-        res = self.model.generate(
-            audio,
-            language=self.language,
-            temperature=0.0,
-            max_tokens=max_tokens,
-            verbose=False,
-        )
-        return strip_qwen_prefix(getattr(res, "text", str(res)))
+        txt, _ = self.transcribe_tokens(audio, max_tokens=max_tokens)
+        return txt
 
 
 class CohereMLXBackend(Backend):
@@ -282,7 +365,43 @@ def strip_committed_prefix(full_text: str, committed_words: list[str]) -> str:
     return " ".join(words[best_pos:]).strip()
 
 
-def run_rolling(backend: Backend, is_single_pass_ko: bool, pass_interval_s: float) -> None:
+def split_sentences(text: str) -> list[str]:
+    """Split text into sentences at .?!。？！ (preserving trailing unfinished clause, ignoring decimals)."""
+    out: list[str] = []
+    start = 0
+    n = len(text)
+    for i, c in enumerate(text):
+        if c in ".?!。？！":
+            nxt = text[i + 1] if i + 1 < n else None
+            if not c.isascii() or nxt == " " or (nxt is None and i > 0 and text[i - 1].isalpha()):
+                seg = text[start : i + 1].strip()
+                if seg:
+                    out.append(seg)
+                start = i + 1
+    rem = text[start:].strip()
+    if rem:
+        out.append(rem)
+    return out
+
+
+def token_prefix_for_text(backend: QwenMLXBackend, tokens: list[int], target_prefix: str) -> int:
+    """Return number of leading tokens whose decoded text covers target_prefix."""
+    want = re.sub(r"\s+", " ", target_prefix).strip()
+    if not want:
+        return 0
+    for k in range(1, len(tokens) + 1):
+        dec = backend.decode_tokens(tokens[:k])
+        if dec == want or (len(dec) >= len(want) and dec.startswith(want)):
+            return k
+    return len(tokens)
+
+
+def run_rolling(
+    backend: Backend,
+    is_single_pass_ko: bool,
+    pass_interval_s: float,
+    sentence_gate: bool = False,
+) -> None:
     reader = AudioBufferReader()
     backend.load()
     emit({"type": "ready"})
@@ -295,21 +414,38 @@ def run_rolling(backend: Backend, is_single_pass_ko: bool, pass_interval_s: floa
     prev_words: list[str] = []
     agreed_words: list[str] = []
     committed_words: list[str] = []
+    committed_tokens: list[int] = []
+    prev_tail_tokens: list[int] = []
+    prev_sents: list[str] = []
     shown = ""
     passes = 0
     stale_passes = 0
     total_audio_ms = 0
 
     def reset_utterance() -> None:
-        nonlocal audio, prev_text, prev_words, agreed_words, committed_words, shown, passes, stale_passes
+        nonlocal audio, prev_text, prev_words, agreed_words, committed_words
+        nonlocal committed_tokens, prev_tail_tokens, prev_sents, shown, passes, stale_passes
         audio = np.empty(0, dtype=np.float32)
         prev_text = ""
         prev_words = []
         agreed_words = []
         committed_words = []
+        committed_tokens = []
+        prev_tail_tokens = []
+        prev_sents = []
         shown = ""
         passes = 0
         stale_passes = 0
+
+    def run_pass(buf: np.ndarray, limit: int) -> tuple[str, list[int]]:
+        if isinstance(backend, QwenMLXBackend) and (backend.speculative or sentence_gate):
+            return backend.transcribe_tokens(
+                buf,
+                max_tokens=limit,
+                forced_prefix=committed_tokens if sentence_gate else None,
+                draft_tokens=prev_tail_tokens if backend.speculative else None,
+            )
+        return backend.transcribe(buf, max_tokens=limit), []
 
     while True:
         incoming, eof = reader.drain()
@@ -326,9 +462,9 @@ def run_rolling(backend: Backend, is_single_pass_ko: bool, pass_interval_s: floa
                     t0 = time.perf_counter()
                     sec = len(audio) / SR
                     limit = min(192, max(32, int(sec * 7) + 24))
-                    full = backend.transcribe(audio, max_tokens=limit)
+                    full, _ = run_pass(audio, limit)
                     pass_ms = int(round((time.perf_counter() - t0) * 1000))
-                    rest = strip_committed_prefix(full, committed_words)
+                    rest = full.strip() if sentence_gate else strip_committed_prefix(full, committed_words)
                     if rest:
                         emit({
                             "type": locked_kind(rest),
@@ -336,6 +472,7 @@ def run_rolling(backend: Backend, is_single_pass_ko: bool, pass_interval_s: floa
                             "pass_ms": pass_ms,
                             "audio_ms": int(round(len(audio) / 16.0)),
                         })
+                        time.sleep(0.05)
                 elif shown:
                     emit({
                         "type": locked_kind(shown),
@@ -343,6 +480,7 @@ def run_rolling(backend: Backend, is_single_pass_ko: bool, pass_interval_s: floa
                         "pass_ms": 0,
                         "audio_ms": int(round(len(audio) / 16.0)),
                     })
+                    time.sleep(0.05)
                 emit({"type": "done"})
                 return
             time.sleep(0.02)
@@ -361,10 +499,73 @@ def run_rolling(backend: Backend, is_single_pass_ko: bool, pass_interval_s: floa
         limit = min(192, max(32, int(sec * 7) + 24))
 
         t0 = time.perf_counter()
-        full = backend.transcribe(audio, max_tokens=limit)
+        full, tail_tokens = run_pass(audio, limit)
         pass_ms = int(round((time.perf_counter() - t0) * 1000))
         audio_ms = int(round(len(audio) / 16.0))
 
+        # Sentence-end gated mode (for single-pass KO): lock completed `.?!` sentences
+        # with forced-prefix decoding and never display volatile half-finished partials.
+        if sentence_gate and isinstance(backend, QwenMLXBackend):
+            passes += 1
+            if passes > 1 and full == prev_text:
+                stale_passes += 1
+            else:
+                stale_passes = 0
+
+            sents = split_sentences(full)
+            commit_n = 0
+            # Commit every leading complete sentence that stayed stable across 2 consecutive passes,
+            # or that has >= 2 complete sentences behind it.
+            for idx, s in enumerate(sents):
+                if not s or s[-1] not in ".?!。？！":
+                    break
+                stable = idx < len(prev_sents) and prev_sents[idx] == s
+                buried = len(sents) - idx >= 3
+                if stable or buried:
+                    commit_n = idx + 1
+                else:
+                    break
+
+            if commit_n > 0:
+                committed_str = " ".join(sents[:commit_n])
+                emit({
+                    "type": locked_kind(committed_str),
+                    "text": committed_str,
+                    "pass_ms": pass_ms,
+                    "audio_ms": audio_ms,
+                })
+                k_tok = token_prefix_for_text(backend, tail_tokens, committed_str)
+                committed_tokens.extend(tail_tokens[:k_tok])
+                prev_tail_tokens = tail_tokens[k_tok:]
+                rem_sents = sents[commit_n:]
+                prev_sents = rem_sents
+                prev_text = " ".join(rem_sents)
+                stale_passes = 0
+                if not rem_sents and len(audio) >= NEAR_LIMIT_SAMPLES:
+                    reset_utterance()
+                continue
+
+            if passes > 1 and (stale_passes >= 2 or len(audio) >= LONGEST_SAMPLES):
+                if full.strip():
+                    emit({
+                        "type": locked_kind(full.strip()),
+                        "text": full.strip(),
+                        "pass_ms": pass_ms,
+                        "audio_ms": audio_ms,
+                    })
+                reset_utterance()
+                continue
+
+            if not full and not committed_tokens and len(audio) >= 5 * SR:
+                reset_utterance()
+                continue
+
+            prev_text = full
+            prev_sents = sents
+            prev_tail_tokens = tail_tokens
+            continue
+
+        prev_tail_tokens = tail_tokens
         cur_words = full.split()
 
         # Determine stable prefix
@@ -448,17 +649,24 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--language", default=None)
     ap.add_argument("--single-pass-ko", action="store_true")
+    ap.add_argument("--sentence-gate", action="store_true")
+    ap.add_argument("--speculative", action="store_true")
     ap.add_argument("--pass-interval", type=float, default=1.0)
     args = ap.parse_args()
 
     try:
         if args.backend == "qwen":
-            backend: Backend = QwenMLXBackend(args.model, args.language)
+            backend: Backend = QwenMLXBackend(args.model, args.language, speculative=args.speculative)
         elif args.backend == "cohere":
             backend = CohereMLXBackend(args.model, args.language or "en")
         else:
             backend = OpenRouterMAIBackend(args.model, args.language or "en")
-        run_rolling(backend, is_single_pass_ko=args.single_pass_ko, pass_interval_s=args.pass_interval)
+        run_rolling(
+            backend,
+            is_single_pass_ko=args.single_pass_ko,
+            pass_interval_s=args.pass_interval,
+            sentence_gate=args.sentence_gate,
+        )
     except Exception as exc:
         emit({"type": "exited", "reason": str(exc)})
         sys.exit(1)
