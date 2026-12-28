@@ -1,53 +1,95 @@
 # RSH-20261228-001: Single-Pass Dual-Output Acoustic Chain-of-Thought (`v015-0.6B`)
 
 Opened: 2026-12-28 23-54-00 KST  
+Updated: 2026-12-29 05-05-00 KST  
 Recorded by agent: gemini-4-neon  
 Related records: `RSH-20261208-001`  
-Training runs: `v015a-dual-q14kd` (GPU 0) and `v015b-dual-q14kd-stab` (GPU 1) on `gpu01` (2x RTX 3090)
+Training runs: `v015a-dual-q14kd` (GPU 0), `v015b-dual-q14kd-stab` (GPU 1), and `v015a-0500-mtp` on `gpu01` (2x RTX 3090)
 
 ## Question
 
-Can emitting both the source transcript and target translation inside a single generation (`language Auto->{Tgt}<asr_text>{src}\n{tgt}<|im_end|>`) on `Qwen3-ASR-0.6B` deliver dual-line `EN + KO` captions from one model without doubling VRAM — and how does it affect translation quality, proper-noun retention, and rolling-window stability?
+Can emitting both the source transcript and target translation inside a single generation (`language Auto->{Tgt}<asr_text>{src}\n{tgt}<|im_end|>`) on `Qwen3-ASR-0.6B` deliver dual-line `EN + KO` captions from one model without doubling VRAM — and how does it affect translation quality, proper-noun retention, rolling-window flicker, and M-series decode latency (including speculative prefix reuse and a 1-layer MTP drafter)?
 
 ## Background & Motivation
 
-Auditioning `v014-0.6b-q14kd` in 1x real time on `parakeet-lab.lost.plus` (3-minute `Introducing Skydive in ChatGPT` clip, `yeowoolmac` M4 Pro) exposed three real-world UX failures hidden by offline FLEURS chrF:
+Auditioning `v014-0.6b-q14kd` in 1x real time on `parakeet-lab.lost.plus` (3-minute `Introducing Skydive in ChatGPT` clip, `yeowoolmac` M4 Pro 24 GB) exposed three real-world UX failures hidden by offline FLEURS chrF:
 
 1. **Proper-noun mangling in Korean:** The `en` track heard `OpenAI`, `ChatGPT`, `multi-touch`, and `SkyDive` accurately, while the `ko` track transliterated or garbled them (`오픈 아이`, `채챗이 티(ChatGPT)`, `마이터스`, `스카이다이브`) because FLEURS (`85%` Hangul-only) and `v013` lacked modern tech/brand nouns and the `Qwen3-14B` teacher prompt had no Latin-preservation instruction.
-2. **Severe mid-sentence KO flicker (`112` flickers in 3 min):** Direct `audio -> ko` guessed complete SOV Korean verbs on every 1-second SVO English partial, then rewrote the whole paragraph each second.
-3. **Rolling latency (`434.9 ms` avg pass):** Re-decoding ~80% repeated tokens from scratch on every 1-second pass wasted M4 Pro memory bandwidth.
+2. **Severe mid-sentence KO flicker (`119` prefix-break flickers in 3 min):** Direct `audio -> ko` guessed complete SOV Korean verbs on every 1-second SVO English partial, then rewrote the whole paragraph each second.
+3. **Rolling latency (`434.9 ms` avg pass):** Re-decoding roughly 80% repeated tokens from scratch on every 1-second pass wasted M4 Pro memory bandwidth.
 
-## Early Findings
+## Training Setup (`v015a` vs `v015b`)
 
-### 1. Acoustic Chain-of-Thought Jump (`v015a` at `step-000500`, 20% of training)
+- **Base warm-start:** `Qwen/Qwen3-ASR-0.6B-hf` merged with `v014-0.6b-q14kd/step-002500` LoRA (`LoRA r=32, alpha=64` on attention + MLP).
+- **Data mix on `gpu01`:** Core-10 `google/fleurs` (`de, en, es, fr, ja, ko, ru, th, vi, zh`, `27,544` clips / 90 language pairs) + `574` synthesized tech/brand `en -> ko` clips (`1.00 h`, 16 `edge-tts` neural voices, zero Skydive mentions) preserving Latin product/brand names inside natural Korean.
+- **Loss:** Exact CE on `{src}\n`, `65%` `unsloth/Qwen3-14B-bnb-4bit` privileged-text exact-vocab KL (`T=1.5`, prompted to preserve Latin tech/brand proper nouns) + `35%` CE on `{tgt}`, plus prefix-continuation masking and 2-clip rolling concatenation.
+- **Parallel 2,500-step runs (334 min each, zero OOM):**
+  - `v015a-dual-q14kd`: `tech-weight=0.18`, `prefix-prob=0.30`, `concat-prob=0.15`, `lr=1e-4`.
+  - `v015b-dual-q14kd-stab`: `tech-weight=0.25`, `prefix-prob=0.50`, `concat-prob=0.30`, `lr=1.2e-4`.
 
-Warm-starting `Qwen3-ASR-0.6B` from `v014-0.6b-q14kd/step-002500` and training with single-pass `{src}\n{tgt}` (CE on `{src}\n`, `65%` `Qwen3-14B` NF4 privileged-text exact-vocab KL + `35%` CE on `{tgt}`, plus `574` tech `en->ko` pairs and prefix-continuation masking) produced a major quality jump rather than merely a dual-caption QoL gain.
+## Findings
 
-Evaluated on the exact 40-sentence FLEURS dev set (`dev_texts.json`) at just `step-000500`:
+### 1. Acoustic Chain-of-Thought Jump — Full 10-Checkpoint FLEURS Leaderboard
 
-| Core pair (40 sent FLEURS dev) | `v014-0.6b` (direct, CE) | `v015a-0.6B` (`step-000500`, dual) | Delta | Source ASR (`src_chrf`) | Clean `\n` split |
-|---|---:|---:|---:|---:|---:|
-| `en -> ko` | `27.9` | **`29.3`** | **`+1.4`** | `95.7` | `40/40` |
-| `ja -> ko` | `21.6` | **`24.5`** | **`+2.9`** | `80.1` | `40/40` |
-| `zh -> ko` | `20.4` | **`22.4`** | **`+2.0`** | `86.0` | `40/40` |
-| `ko -> en` | `45.5` | **`53.0`** | **`+7.5`** | `87.5` | `40/40` |
-| **Core-4 mean** | `28.85` | **`32.30`** | **`+3.45`** | `87.33` | **`160/160` (100%)** |
-| Noise hallucination | `0/18` | **`0/12`** | — | — | — |
+Evaluated on the exact 40-sentence FLEURS dev set (`dev_texts.json`) across all 10 checkpoints (all achieved `0/12` noise hallucination; `9/10` achieved `160/160` clean `\n` splits, with `v015a-step-001500` at `159/160`):
+
+| Checkpoint | `en->ko` | `ja->ko` | `zh->ko` | `ko->en` | **Core-4 mean** | `src_chrf` | Noise |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v014-0.6b` (direct, CE ref) | `27.9` | `21.6` | `20.4` | `45.5` | `28.85` | — | `0/18` |
+| **`v015a-step-000500` (winner)** | **`29.3`** | **`24.5`** | **`22.4`** | **`53.0`** | **`32.30`** | `87.33` | `0/12` |
+| `v015a-step-002500` | `29.4` | `23.8` | `21.3` | `50.9` | `31.35` | `87.23` | `0/12` |
+| `v015b-step-001000` | `26.8` | `24.2` | `22.8` | `51.3` | `31.27` | `87.05` | `0/12` |
+| `v015b-step-001500` | `29.4` | `23.6` | `22.3` | `49.4` | `31.17` | `86.95` | `0/12` |
+| `v015b-step-000500` | `27.7` | `25.5` | `21.3` | `49.2` | `30.93` | `87.53` | `0/12` |
+| `v015a-step-001000` | `27.8` | `23.1` | `21.4` | `50.9` | `30.80` | `87.03` | `0/12` |
+| `v015b-step-002000` | `27.6` | `22.8` | `23.2` | `49.5` | `30.78` | `87.47` | `0/12` |
+| `v015b-step-002500` | `27.4` | `23.5` | `22.1` | `49.8` | `30.70` | `87.75` | `0/12` |
+| `v015a-step-001500` | `29.6` | `22.3` | `21.4` | `49.4` | `30.68` | `87.03` | `0/12` |
+| `v015a-step-002000` | `29.0` | `23.3` | `20.8` | `49.0` | `30.52` | `87.33` | `0/12` |
 
 **Why it works (same mechanism as `a-v4-cot` in `RSH-20261208-001`):**
-- In direct `audio -> tgt`, a `0.6B` 28-layer decoder must simultaneously resolve noisy phonemes, homophones, and SVO<->SOV reordering in a single pass, starving capacity (`ko -> en` plateaued at `45.5`).
-- Emitting `{src}\n` first acts as zero-waste **acoustic Chain-of-Thought**: the first span dedicates all 28 layers to crisp transcription (`en 95.7`, `ko 87.5`), and the target span after `\n` attends directly to clean 1D text tokens already in the KV cache — dedicating all 28 layers to translation (lifting `0.6B` `ko -> en` to `53.0`, matching `v014-1.7B` territory) and enabling direct copying of Latin proper nouns.
-- Unlike screenshot CoT (where `<ocr>...</ocr>` is hidden overhead), live captioning wants both source and target lines on screen anyway, so the quality jump comes for free.
+- In direct `audio -> tgt`, a `0.6B` 28-layer decoder must simultaneously resolve noisy phonemes, homophones, and SVO<->SOV reordering in one pass (`ko -> en` plateaued at `45.5`).
+- Emitting `{src}\n` first acts as zero-waste **acoustic Chain-of-Thought**: all 28 layers first produce crisp 1D source tokens (`en 95.7`, `ko 87.5`), and the target span after `\n` attends directly to clean text tokens already in the KV cache — lifting `0.6B` `ko -> en` by **`+7.5`** to `53.0` (`+3.45` core-4 overall) and letting the model directly copy Latin proper nouns (`OpenAI`, `ChatGPT`, and completely unseen `SkyDive`) into Korean.
+- **Why `step-000500` beat `step-002500`:** Warm-starting from `v014-0.6b-q14kd` (which had seen 81.7k `v013` clips) mastered `{src}\n{tgt}` + Latin proper-noun preservation within ~1 epoch of FLEURS (`step-000500`), before mildly overfitting to the smaller HF-only mix (without `v013`) by `step-002500`. Higher `v015b` stability/tech mixing (`25%` tech, `50%` prefix, `30%` concat) slightly hurt `en->ko` and `ko->en` relative to `v015a`.
 
-### 2. Zero-Training Rolling Inference Baseline (`v014-0.6b-q14kd` Gated + Spec)
+### 2. Real-Time 1x Lab Audition on M4 Pro (MLX 8-bit)
 
-Prototyped on `yeowoolmac` (M4 Pro) in `scripts/audition/audition_worker.py` (`c490c91`) before `v015` finishes:
+Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `836 MB`, exact `1005`-tensor / `197`-module key match to stock `Qwen3-ASR-0.6B-8bit`) and captured 3-minute 1x real-time traces on `yeowoolmac` (M4 Pro 24 GB) for `parakeet-lab.lost.plus`:
 
-- **Sentence-end `.?!` gating + forced-prefix locking:** Cut KO flickers from **`112 -> 0`** (`-100%`) across the 3-minute Skydive clip (`51` clean sentences, `1,536` KO chars).
-- **Rolling prefill token-reuse speculative verify:** Verifying the previous pass's tokens in one parallel MLX prefill and trimming the KV cache on first mismatch cut average pass latency from **`434.9 ms -> 247.1 ms`** (`1.76x` faster; KO `482.8 -> 265.5 ms`, EN `387.9 -> 243.0 ms`) with zero extra weights.
+| Trace (`skydive-clip-16k.wav`, 180 s) | Passes / Model | Avg pass | EN pass | KO pass | Max pass | EN flk | KO flk | KO chars | Latin hits in KO (`OpenAI`/`ChatGPT`/`SkyDive`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `v014-0.6b-q14kd` (baseline) | 2 passes (EN + KO) | `434.9 ms` | `387.9 ms` | `482.8 ms` | `994 ms` | `103` | `119` | `1,500` | `0 / 0 / 0` |
+| `v014-0.6b-q14kd-gated` (`c490c91`) | 2 passes, gated+spec | `247.1 ms` | `243.0 ms` | `265.5 ms` | `856 ms` | `99` | **`0`** | `1,577` | `0 / 2 / 0` |
+| `v015a-dual` (1st run, no KO prefix reuse) | **1 pass**, dual+spec | `305.9 ms` | `232.0 ms` | `662.5 ms` | `1,060+ ms` | `17` | **`0`** | `1,232` | `2 / 3 / 3` |
+| **`v015a-dual` (forced KO prefix, live)** | **1 pass**, dual+spec | **`272.1 ms`** | **`231.3 ms`** | **`453.0 ms`** | **`873 ms`** | **`93`** | **`0`** | **`1,467`** | **`2 / 3 / 2`** (+ `Skydiv Live`) |
 
-## Open Questions & Active Follow-Up
+*(Note: `EN flk` in the table uses exact partial prefix-break count across all 4 traces for apples-to-apples comparison.)*
 
-1. **Full 2,500-step convergence (`v015a` vs `v015b`):** Compare `v015a` (`18%` tech, `30%` prefix, `15%` 2-clip concat) against `v015b` (`25%` tech, `50%` prefix, `30%` 2-clip concat) at `step-002500` on FLEURS dev, frozen `test-full`, and the unseen 3-minute Skydive clip.
-2. **Real-world proper-noun retention:** Verify on the unseen Skydive audio whether `OpenAI`, `ChatGPT`, `multi-touch`, and `Skydive` stay clean in Korean output without regressing general Korean fluency.
-3. **Paying for 2x dual tokens on Apple Silicon:** Train the 1-layer `17.83M`-param recurrent MTP drafter (`k=3`, ~18 MB at 8-bit MLX, sharing frozen `embed_tokens` and `lm_head`) on top of the winning `v015-0.6B` checkpoint and benchmark combined rolling speculative verify + MTP latency on `yeowoolmac`.
+**Key inference mechanics (`scripts/audition/run_v015_dual_capture.py`):**
+- **Qwen3 BPE merged newline tokens:** `".\n"` (`624`), `"?\n"` (`5267`), and `"!\n"` (`4894`) are single merged BPE tokens rather than `.` + `198`. Stopping EN mid-sentence passes on `nl_tok_ids = {i | "\n" in decode([i])}` handles all of them cleanly.
+- **Same-KV-cache forced KO prefix reuse:** Mid-sentence passes stop at `\n` using rolling speculative prefill verify (`231.3 ms` avg — faster than `v014-gated`). Once an EN sentence ends with `.?!` and stabilizes across 2 passes, feeding `[sep_tok] + committed_ko_tokens` in one parallel step inside the **exact same KV cache** skips both audio re-prefill and re-decoding already-committed Korean sentences, cutting KO pass latency from `662.5 ms -> 453.0 ms`, max latency to `873 ms`, and expanding full 3-minute Korean coverage from `1,232 -> 1,467` chars at **`0` KO flickers**.
+
+### 3. 1-Layer `17.83M` MTP Drafter (`k=3`) — Honest Negative Result & Hardware Physics
+
+To test whether Multi-Token Prediction (MTP) could further speed up dual-pass decoding on Apple Silicon, we trained a 1-layer recurrent MTP drafter (`17.83M` params, `34 MB` bf16, `15` tensors, sharing frozen `embed_tokens` and `lm_head`, following DeepSeek-V3 / Qwen3-Next fusion `rms_norm(h) || rms_norm(e) -> Linear(2048, 1024) -> 1 decoder layer`) on top of frozen `v015a-step-000500` on `gpu01` GPU 0 (`2,000` steps, `41.8 min`, `10,098` dual-pass utterances, hard CE against base greedy tokens).
+
+- **Training vs unseen generalization:** Train top-1 agreement reached `68-74%` (`step-1800..2000`, `3.2` epochs over 10k clips), but unseen Skydive audio agreement was only **`35.2% / 33.0% / 29.7%`** (PyTorch on `gpu01`) and **`36.7% / 31.1% / 30.0%`** (MLX on M4 Pro) — verified bit-consistent across PyTorch and MLX.
+- **M4 Pro MLX micro-benchmark (`Qwen3-ASR-0.6B-v015a-0500-8bit`):**
+  - Base 1-tok + `lm_head`: `4.54 ms` (2-tok verify: `4.92 ms`, 3-tok verify: `5.25 ms`).
+  - 1-layer MTP forward: `0.30 ms`, shared `lm_head` (`151,936 x 1024`): `0.80 ms` -> **`1.10 ms` per drafted token**.
+  - **Break-even math on M4 Pro:** `K=1` breaks even only above **`p > 33%`** (`1.00x` at `35%`), `K=2` requires **`p > 49%`**, and `K=3` requires **`p > 58%`** (`K=3` ran `0.83x` at `35%`).
+- **Decision (backtracking discipline):** The `34 MB` MTP checkpoint is preserved as a research artifact, **not** wired into live capture or app decoding. Crossing `60%+` unseen acceptance (`1.5-2.0x` decode speedup) requires training MTP on **`50,000-100,000+` diverse utterances with base logit KL distillation** rather than 10k-clip hard CE.
+
+## Artifacts & Storage
+
+- **Live Lab audition:** `https://parakeet-lab.lost.plus` (`qwen3-asr-0.6b-v015a-dual`, `qwen3-asr-0.6b-v014-q14kd-gated`, `qwen3-asr-0.6b-v014-q14kd`).
+- **Capture script:** `scripts/audition/run_v015_dual_capture.py`.
+- **Backups on `grimoire`:** `~/models/stt/v015/runs/v015a-step-000500-lora`, `~/models/stt/v015/runs/v015a-0500-merged`, `~/models/stt/v015/runs/mtp-v015a-0500.safetensors`.
+- **MLX 8-bit model on `yeowoolmac`:** `~/parakeet-audition/models/Qwen3-ASR-0.6B-v015a-0500-8bit` (+ parked `mtp.safetensors`).
+- **Borrowed training host (`gpu01`):** `/root/v015/` (all scripts, logs, 10 checkpoints, eval JSONs; ready for cleanup or follow-up runs).
+
+## Next Options
+
+1. **Ship `v015a-step-000500` into `Parakeet.app`:** Port rolling speculative prefill verify + sentence-end `.?!` gating + forced committed-KO prefix reuse into Swift/MLX for single-model dual EN+KO live captions (`836 MB`, `0` KO flickers, `~272 ms` avg).
+2. **`v015c` with full `v013` corpus:** Mix `v013` (81.7k clips) with core-10 FLEURS + tech proper-noun pairs to prevent post-`step-500` overfitting and push core-4 past `33+`.
+3. **Scaled KL-MTP (`50-100k+` clips):** Train the 1-layer `17.83M` MTP head with logit KL on a much larger diverse audio mix to push unseen acceptance above `60%` for true `1.5-2.0x` M4 Pro decode acceleration.

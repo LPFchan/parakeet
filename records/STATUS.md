@@ -2,11 +2,11 @@
 
 ## Snapshot
 
-- Last updated: 2026-12-28
+- Last updated: 2026-12-29
 - Overall posture: `active`
-- Current focus: Evaluating single-pass speech translation (`v014` `Qwen3-ASR` + `Qwen3-14B` probability distillation) and multimodal vision grafting (`RSH-20261208-001`) before deciding what ships next.
+- Current focus: Completed `v015-0.6B` single-pass dual-output (`{src}\n{tgt}`) training, M4 Pro 1× real-time audition on `parakeet-lab.lost.plus`, and 1-layer MTP drafter profiling (`RSH-20261228-001`) alongside multimodal vision grafting (`RSH-20261208-001`).
 - Highest-priority blocker: None.
-- Next operator decision needed: Whether/when to ship `v014-0.6b-q14kd` into the macOS app or run further model experiments in the next thread.
+- Next operator decision needed: Whether to integrate `v015a-step-000500` (single-pass dual + rolling spec + sentence-gated forced KO prefix) into `Parakeet.app`, run a scaled `v015c`/KL-MTP pass on `gpu01`, or clean up `gpu01`.
 - Related decisions: None yet.
 
 ## Current State Summary
@@ -19,11 +19,15 @@ Parakeet `v2.0.8` is shipped on `main` using Nemotron 3.5 ASR (Core ML) + Apple 
 
 - Goal: Measure whether a single tiny model can replace or augment Nemotron + Apple Translation for speech and screenshot translation.
 - Status: `in progress`
-- Current work: Completed `Qwen3-14B` privileged-text probability distillation on both `0.6B` audio (`v014-0.6b-q14kd`) and `0.6B`/`1.7B` grafted Vision-CoT (`a-v8-*`); experimental Swift single-pass app branch preserved on `pt/qwen-steer-only`.
-- Related ids: `RSH-20261208-001`
+- Current work: Completed `Qwen3-14B` privileged-text probability distillation on `0.6B` audio (`v014-0.6b-q14kd`), `0.6B`/`1.7B` grafted Vision-CoT (`a-v8-*`), and single-pass dual-output (`{src}\n{tgt}`) `v015a-step-000500` (`32.30` FLEURS core-4, `0` KO flickers, `272.1 ms` avg on M4 Pro, Latin proper nouns preserved); experimental Swift single-pass app branch preserved on `pt/qwen-steer-only`.
+- Related ids: `RSH-20261208-001`, `RSH-20261228-001`
 
 ## Recent Changes To Project Reality
 
+- 2026-12-29:
+  - Change: Completed `v015a`/`v015b` 2,500-step single-pass dual `{src}\n{tgt}` training with `Qwen3-14B` KL distillation on `gpu01`, shipped 1× real-time M4 Pro trace (`qwen3-asr-0.6b-v015a-dual`, `272.1 ms` avg, `0` KO flickers, `OpenAI`/`ChatGPT`/`SkyDive` preserved) to `parakeet-lab.lost.plus`, and benchmarked a 1-layer `17.83M` MTP drafter (honestly parked at `35%` unseen acceptance vs `33%`/`49%` M4 Pro break-even).
+  - Why it matters: One `836 MB` `0.6B` model now delivers dual EN+KO live captions with `+3.45` FLEURS core-4 gain (`ko->en +7.5`) and zero Korean flicker without doubling VRAM.
+  - Related ids: `RSH-20261228-001`
 - 2026-12-28:
   - Change: Built and deployed admin-only STT audition timeline at `parakeet-lab.lost.plus` (`lab/`, `ParakeetAudition`, `StdioEngine`, `scripts/audition/audition_worker.py`) with 1× real-time captures on `yeowoolmac` (M4 Pro 24GB) + Apple Translation (`en→ko`) across 9 models (Nemotron 3.5 prod, stock Qwen3-ASR 0.6B/1.7B, single-pass `v014-0.6b-q14kd` & `v014-1.7B`, Cohere Transcribe 2 Nano/2B, OpenRouter MAI-Transcribe 2/2.5).
   - Why it matters: Lets the operator directly audition streaming vs rolling word flicker, real-time latency, and single-pass vs Apple Translation Korean side by side before picking what ships next.
