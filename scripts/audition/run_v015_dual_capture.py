@@ -162,6 +162,13 @@ class DualV015Engine:
                 return k
         return len(tokens)
 
+    def encode_audio_prompt(self, audio: np.ndarray) -> mx.array:
+        feats, fmask, n_aud = self.model._preprocess_audio(audio)
+        base_ids = self.model._build_prompt(n_aud, None, None)
+        input_ids = mx.concatenate([base_ids, self.prompt_suffix], axis=1)
+        aud_feat = self.model.get_audio_features(feats, fmask)
+        return self.model._build_inputs_embeds(input_ids, aud_feat)
+
     def encode_and_decode_en(
         self,
         audio: np.ndarray,
@@ -169,13 +176,9 @@ class DualV015Engine:
         forced_en_prefix: list[int] | None = None,
         max_en_tokens: int = 160,
     ):
-        """Encode audio once and decode EN up to newline; returns prompt_embeds so KO reuses it with 0 audio re-encode."""
+        """Encode audio once and decode EN up to newline; returns prompt_embeds so KO reuses it when no tail audio exists."""
         t0 = time.perf_counter()
-        feats, fmask, n_aud = self.model._preprocess_audio(audio)
-        base_ids = self.model._build_prompt(n_aud, None, None)
-        input_ids = mx.concatenate([base_ids, self.prompt_suffix], axis=1)
-        aud_feat = self.model.get_audio_features(feats, fmask)
-        prompt_embeds = self.model._build_inputs_embeds(input_ids, aud_feat)
+        prompt_embeds = self.encode_audio_prompt(audio)
         prompt_len = prompt_embeds.shape[1]
 
         cache = self.model.make_cache()
@@ -458,21 +461,30 @@ def main():
                     locked_en_toks = en_body[:k_en]
             shown_en = ""
 
-            # Translate EXACTLY up to the committed EN clause(s), reusing prompt_embeds!
+            # Compute uncommitted-tail boundary BEFORE KO decode so KO cannot peek ahead into
+            # uncommitted speech still sitting at the tail of the audio buffer (e.g. "and I can start it").
+            rem_clauses = en_clauses[len(committed_en_clauses) :]
+            rem_words = len(" ".join(rem_clauses).split())
+            commit_words = max(1, len(commit_en.split()))
+            span = max(1, len(audio) - last_commit_audio_samples)
+            cut = len(audio)
+            if rem_words > 0:
+                prop_tail = span * (rem_words / (commit_words + rem_words))
+                rate_tail = (rem_words / 3.0 + 0.15) * SR
+                est_tail = int(np.clip(min(prop_tail, rate_tail), 0.30 * SR, min(4.5 * SR, span * 0.85)))
+                cut = find_quiet_cut(audio, len(audio) - est_tail)
+
             en_prefix_str = " ".join(committed_en_clauses).strip()
             is_comma = commit_en[-1] in ",;:"
+            ko_embeds = eng.encode_audio_prompt(audio[:cut]) if (rem_words > 0 and cut >= SR // 2 and cut < len(audio) - SR // 5) else prompt_embeds
             ko_new_text, ko_new_toks, total_ms = eng.decode_ko_for_prefix(
-                prompt_embeds, en_prefix_str, forced_ko_tokens=committed_ko_toks, t0=t0
+                ko_embeds, en_prefix_str, forced_ko_tokens=committed_ko_toks, t0=t0
             )
             emit_ko_dedup(ko_new_text, ko_new_toks, total_ms, audio_ms, is_comma=is_comma)
             stale = 0
             mx.clear_cache()
             # 2-tier sliding window reset: prefer sentence boundaries (>=18s), fall back to commas (>=23s),
             # carrying forward only the quiet-snapped audio tail of any uncommitted next clause.
-            rem_clauses = en_clauses[len(committed_en_clauses) :]
-            rem_words = len(" ".join(rem_clauses).split())
-            commit_words = max(1, len(commit_en.split()))
-            span = max(1, len(audio) - last_commit_audio_samples)
             should_slide = (
                 ((not is_comma) and len(audio) >= int(SLIDE_SENT_S * SR))
                 or (is_comma and len(audio) >= int(SLIDE_COMMA_S * SR))
@@ -481,13 +493,9 @@ def main():
                 if rem_words == 0:
                     reset_utt()
                 else:
-                    prop_tail = span * (rem_words / (commit_words + rem_words))
-                    est_tail = int(np.clip(prop_tail, 0.35 * SR, min(4.5 * SR, span * 0.85)))
-                    cut = find_quiet_cut(audio, len(audio) - est_tail)
                     reset_utt(keep_audio=audio[cut:].copy())
                 continue
-            est_tail = int(min(span * 0.85, rem_words / 3.2 * SR)) if rem_words else 0
-            last_commit_audio_samples = max(last_commit_audio_samples, len(audio) - est_tail)
+            last_commit_audio_samples = max(last_commit_audio_samples, cut if rem_words > 0 else len(audio))
         else:
             if passes > 1 and en_text == " ".join(prev_en_clauses):
                 stale += 1
