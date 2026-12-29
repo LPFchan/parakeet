@@ -4,9 +4,9 @@
 
 - Last updated: 2026-12-29
 - Overall posture: `active`
-- Current focus: Completed `v015d-step-001500` (`0.6B` single-pass dual `{src}\n{tgt}` with `28%` word-aligned mid-sentence truncation augmentation; `Core-4 = 32.28`, `src_chrf = 88.58`, `0/40` fake mid-sentence periods vs `31/40` on `v015c`) and live M4 Pro 1× audition `qwen3-asr-0.6b-v015d-live` (`188.2 ms` avg, `0/248` partial fake periods, `6` EN / `0` KO flickers, `572 ms` max; `RSH-20261228-001`) alongside multimodal vision grafting (`RSH-20261208-001`).
+- Current focus: Completed `v015e-step-001500` (`0.6B` single-pass dual `{src}\n{tgt}` distilled from `Qwen3-32B` NF4 Sequence-KD + Logit-KL on top of `v015d-1500`; `en->ko = 30.0`, `Core-4 = 32.25`, `src_chrf = 88.45`, `1/40` fake periods) and live M4 Pro 1× audition `qwen3-asr-0.6b-v015e-32bkd` (`194.1 ms` avg, `0/248` partial fake periods, `4` EN / `0` KO flickers, `6.67s` max KO gap; `RSH-20261228-001`) alongside multimodal vision grafting (`RSH-20261208-001`).
 - Highest-priority blocker: None.
-- Next operator decision needed: Whether to integrate `v015d-step-001500` (`0.5s` cadence + `Lock5/Disp1` + 2-tier sliding reset + comma KO flush) into `Parakeet.app`, run a scaled KL-MTP drafter on `gpu01`, or clean up `gpu01`.
+- Next operator decision needed: Whether to integrate `v015e-step-001500` (`0.5s` cadence + `Lock5/Disp1` + 2-tier sliding reset + comma KO flush) into `Parakeet.app`, test `v015d/v015e` ASR + Apple Translation / hotword carry-forward, or clean up `gpu01`.
 - Related decisions: None yet.
 
 ## Current State Summary
@@ -25,8 +25,8 @@ Parakeet `v2.0.8` is shipped on `main` using Nemotron 3.5 ASR (Core ML) + Apple 
 ## Recent Changes To Project Reality
 
 - 2026-12-29:
-  - Change: Trained `v015d-step-001500` (`0.6B` DDP on `gpu01`) with `26,075` `MMS_FA+uroman` word-aligned mid-sentence truncations (`28%` mix), cutting held-out 45%-cut fake periods from `31/40 (77.5%) -> 0/40 (0.0%)` while raising FLEURS `Core-4` to `32.28` (`+0.90`) and `src_chrf` to `88.58` (`+0.58`), and shipped `qwen3-asr-0.6b-v015d-live` (`0.5s` cadence, `unfixed=5` lock + `display_unfixed=1` live tail, `0/248` partial fake periods, `188.2 ms` avg, `6` EN / `0` KO flickers) to `parakeet-lab.lost.plus`.
-  - Why it matters: Solves the rolling-buffer responsiveness vs flicker/hallucination tradeoff in a single `0.6B` model without regex hacks or doubling VRAM.
+  - Change: Trained `v015d-step-001500` (`28%` word-aligned mid-sentence truncation; `31/40 -> 0/40` fake periods) and `v015e-step-001500` (`Qwen3-32B` NF4 Sequence-KD + Logit-KL on `5,855` re-translated EN clips; `en->ko 28.3 -> 30.0`, `Core-4 32.25`, `1/40` fake periods), and shipped live M4 Pro 1× traces `qwen3-asr-0.6b-v015d-live` and `qwen3-asr-0.6b-v015e-32bkd` (`194.1 ms` avg, `0/248` partial fake periods, `4` EN / `0` KO flickers, `6.67s` max KO gap) to `parakeet-lab.lost.plus`.
+  - Why it matters: Delivers fast, low-flicker dual EN+KO live captions with natural spoken Korean in a single `0.6B` model without regex period hacks or doubling VRAM.
   - Related ids: `RSH-20261228-001`
 - 2026-12-28:
   - Change: Built and deployed admin-only STT audition timeline at `parakeet-lab.lost.plus` (`lab/`, `ParakeetAudition`, `StdioEngine`, `scripts/audition/audition_worker.py`) with 1× real-time captures on `yeowoolmac` (M4 Pro 24GB) + Apple Translation (`en→ko`) across 9 models (Nemotron 3.5 prod, stock Qwen3-ASR 0.6B/1.7B, single-pass `v014-0.6b-q14kd` & `v014-1.7B`, Cohere Transcribe 2 Nano/2B, OpenRouter MAI-Transcribe 2/2.5).

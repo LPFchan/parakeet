@@ -66,7 +66,8 @@ Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `8
 | `v015c-dual-locked` (before sliding reset) | **1 pass**, dual+PrefixLock+Comma | `257.0 ms` | `207.0 ms` | `410.9 ms` | **`668 ms`** | **`0`** | **`0`** | `1,651` | `2 / 3 / 6` (`2048` & `Skydive lives` restored!) |
 | `v015c-dual-locked` (+ 2-tier sliding reset) | **1 pass**, dual+PrefixLock+Comma+Slide | `228.6 ms` | `180.3 ms` | `387.0 ms` | `681 ms` | **`0`** | **`0`** | `1,714` | `2 / 1 / 4` (0 mid-sentence 28s cuts; `max_aud=21.7s`) |
 | `v015c-fast` (`0.5s`, `unfixed=2`, before `v015d`) | **1 pass**, dual+PrefixLock+Comma+Slide | `182.1 ms` | `152.2 ms` | **`315.4 ms`** | `576 ms` | `1` | **`0`** | `1,680` | Greedy `unfixed=2` trapped LM completions (`easy to use. Fast`, `you've used`) |
-| **`v015d-live` (`v015d-1500` + `0.5s` + live tail, live)** | **1 pass**, dual+Lock5+Disp1+Comma+Slide | **`188.2 ms`** | **`157.1 ms`** | `365.5 ms` | **`572 ms`** | `6` | **`0`** | **`1,796`** | **`2 / 1 / 4`** (**`0/248` partial fake periods**; `incredibly fast`, `17 times`, `very empowering` all clean!) |
+| `v015d-live` (`v015d-1500` + `0.5s` + live tail) | **1 pass**, dual+Lock5+Disp1+Comma+Slide | **`188.2 ms`** | **`157.1 ms`** | `365.5 ms` | **`572 ms`** | `6` | **`0`** | **`1,796`** | `2 / 1 / 4` (`0/248` partial fake periods; `incredibly fast`, `17 times`, `very empowering`) |
+| **`v015e-32bkd` (`v015e-1500`, `Qwen3-32B` KD, live)** | **1 pass**, dual+Lock5+Disp1+Comma+Slide | `194.1 ms` | `164.2 ms` | `361.8 ms` | `596 ms` | **`4`** | **`0`** | `1,733` | **`2 / 2 / 4`** (`0/248` partial fake periods; `6.67s` max KO gap; `en->ko` `+1.7` chrF++) |
 
 *(Note: `EN flk` in the table uses exact partial prefix-break count across all 4 traces for apples-to-apples comparison.)*
 
@@ -115,6 +116,23 @@ Using `torchaudio.pipelines.MMS_FA` + `uroman` across both RTX 3090s on `gpu01`,
 **Live 1x M4 Pro breakthrough (`qwen3-asr-0.6b-v015d-live`):**
 - Decoupling the **model prefix lock (`--unfixed-tokens 5`)** from **live partial display (`--display-unfixed-tokens 1`)** at `--chunk-s 0.5` (plus a 10-line silence-echo guard for 3s silent pauses) yields **`0 / 248` (`0.0%`) partial fake periods** with zero regex stripping, **`188.2 ms` avg** (`157.1 ms` EN, `365.5 ms` KO, `572 ms` max), **`6` EN / `0` KO flickers** (`94%` EN / `100%` KO reduction vs `v014`), **`1,796` KO chars** (`3.02s` median / `7.48s` max KO gap), and full accuracy on every tricky phrase (`"because it's incredibly fast."`, `"over 17 times faster than any computer use we've done before"`, `"and it makes it very empowering."`).
 
+### 2d. `v015e` (`Qwen3-32B` NF4 Sequence-KD + Logit-KL, Pipeline Split GPU 1 / GPU 0)
+
+To upgrade Korean translation fluency without losing `v015d`'s streaming stability, we:
+1. Re-translated all **`5,855`** `v013` + `FLEURS` EN train clips into natural spoken Korean using **`unsloth/Qwen3-32B-bnb-4bit`** (exact `151,936` vocab match; `25.9 min` across 2x 3090).
+2. Warm-started from `v015d-step-001500` on GPU 0 while keeping `Qwen3-32B` NF4 on GPU 1 (`kd_alpha=0.75`, upweighted `en->ko` to ~24% of samples, `24%` mid-sentence truncation, `1,500` steps in `2h 30m`, `5.7 s/step`, GPU 0 `4.8 GB` / GPU 1 `18.7 GB`).
+
+| `v015e` Checkpoint | `en->ko` | `ja->ko` | `zh->ko` | `ko->en` | **Core-4 mean** | `src_chrf` | Full EN `.` | Trunc Fake `.` | Noise |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v015e-step-000300` | `29.5` | `24.6` | `22.0` | `50.3` | `31.60` | `88.45` | `40/40` | `1/40` | `0/12` |
+| `v015e-step-000600` | `29.1` | `24.1` | `23.1` | `51.8` | `32.03` | `88.73` | `40/40` | `1/40` | `0/12` |
+| `v015e-step-000900` | `29.3` | `23.7` | `24.0` | `50.2` | `31.80` | `88.03` | `40/40` | `1/40` | `0/12` |
+| `v015e-step-001200` | `29.5` | `23.3` | `23.3` | `51.6` | `31.92` | `88.20` | `40/40` | `1/40` | `0/12` |
+| **`v015e-step-001500` (winner)** | **`30.0`** | `24.8` | `23.2` | `51.0` | **`32.25`** | `88.45` | **`40/40`** | **`1/40`** | **`0/12`** |
+
+- **`en->ko` rose `+1.7` chrF++** (`28.3 -> 30.0`, first dual checkpoint to reach `30.0` on FLEURS `en->ko`).
+- Live 1x M4 Pro capture (`qwen3-asr-0.6b-v015e-32bkd`): **`194.1 ms` avg** (`164.2 ms` EN, `361.8 ms` KO, `596 ms` max), **`4` EN / `0` KO flickers** (`96%` EN reduction vs `v014`), **`0/248` partial fake periods**, `3.01s` median / **`6.67s` max KO gap**, fixing major `v015d` Korean mistranslations (`"훨씬 더 작다" -> "훨씬 더 똑똑하고"`, `"역사상 거의 한 번도 바뀌지 않았는데" -> "역사상 아주 드물게 일어났습니다"`, `"정말 흥미롭습니다" -> "정말 기대가 되어 있어요"`). Remaining residual slips (`"흥분하고 있습니다"` once, `"스타일링을"` for `"steer"`, `"엔지니어링 개발에 일하고"`) reflect the `0.6B` Korean generation capacity floor.
+
 ### 3. 1-Layer `17.83M` MTP Drafter (`k=3`) — Honest Negative Result & Hardware Physics
 
 To test whether Multi-Token Prediction (MTP) could further speed up dual-pass decoding on Apple Silicon, we trained a 1-layer recurrent MTP drafter (`17.83M` params, `34 MB` bf16, `15` tensors, sharing frozen `embed_tokens` and `lm_head`, following DeepSeek-V3 / Qwen3-Next fusion `rms_norm(h) || rms_norm(e) -> Linear(2048, 1024) -> 1 decoder layer`) on top of frozen `v015a-step-000500` on `gpu01` GPU 0 (`2,000` steps, `41.8 min`, `10,098` dual-pass utterances, hard CE against base greedy tokens).
@@ -128,13 +146,13 @@ To test whether Multi-Token Prediction (MTP) could further speed up dual-pass de
 
 ## Artifacts & Storage
 
-- **Live Lab audition:** `https://parakeet-lab.lost.plus` (`qwen3-asr-0.6b-v015d-live`, `qwen3-asr-0.6b-v015c-dual-locked`, `qwen3-asr-0.6b-v015c-fast`, `qwen3-asr-0.6b-v015a-dual-locked`, `qwen3-asr-0.6b-v015a-dual`, `qwen3-asr-0.6b-v014-q14kd-gated`, `qwen3-asr-0.6b-v014-q14kd`).
+- **Live Lab audition:** `https://parakeet-lab.lost.plus` (`qwen3-asr-0.6b-v015e-32bkd`, `qwen3-asr-0.6b-v015d-live`, `qwen3-asr-0.6b-v015c-dual-locked`, `qwen3-asr-0.6b-v015c-fast`, `qwen3-asr-0.6b-v015a-dual-locked`, `qwen3-asr-0.6b-v015a-dual`, `qwen3-asr-0.6b-v014-q14kd-gated`, `qwen3-asr-0.6b-v014-q14kd`).
 - **Capture script:** `scripts/audition/run_v015_dual_capture.py`.
-- **Backups on `grimoire`:** `~/models/stt/v015/runs/v015d-step-001500-lora`, `~/models/stt/v015/runs/v015d-1500-merged`, `~/models/stt/v015/runs/v015c-step-000500-lora`, `~/models/stt/v015/runs/v015c-0500-merged`, `~/models/stt/v015/runs/v015a-step-000500-lora`, `~/models/stt/v015/runs/v015a-0500-merged`, `~/models/stt/v015/runs/mtp-v015a-0500.safetensors`.
-- **MLX 8-bit models on `yeowoolmac`:** `~/parakeet-audition/models/Qwen3-ASR-0.6B-v015d-1500-8bit` (recommended winner), `Qwen3-ASR-0.6B-v015c-0500-8bit`, and `Qwen3-ASR-0.6B-v015a-0500-8bit` (+ parked `mtp.safetensors`).
-- **Borrowed training host (`gpu01`):** `/root/v015/` (all scripts, logs, alignments, checkpoints, eval JSONs; ready for cleanup or follow-up runs).
+- **Backups on `grimoire`:** `~/models/stt/v015/runs/v015e-step-001500-lora`, `~/models/stt/v015/runs/v015e-1500-merged`, `~/models/stt/v015/runs/v015d-step-001500-lora`, `~/models/stt/v015/runs/v015d-1500-merged`, `~/models/stt/v015/runs/v015c-step-000500-lora`, `~/models/stt/v015/runs/v015c-0500-merged`, `~/models/stt/v015/runs/v015a-step-000500-lora`, `~/models/stt/v015/runs/v015a-0500-merged`, `~/models/stt/v015/runs/mtp-v015a-0500.safetensors`.
+- **MLX 8-bit models on `yeowoolmac`:** `~/parakeet-audition/models/Qwen3-ASR-0.6B-v015e-1500-8bit` (recommended winner), `Qwen3-ASR-0.6B-v015d-1500-8bit`, `Qwen3-ASR-0.6B-v015c-0500-8bit`, and `Qwen3-ASR-0.6B-v015a-0500-8bit` (+ parked `mtp.safetensors`).
+- **Borrowed training host (`gpu01`):** `/root/v015/` (all scripts, logs, alignments, `en-ko-32b` targets, checkpoints, eval JSONs; ready for cleanup or follow-up runs).
 
 ## Next Options
 
-1. **Ship `v015d-step-001500` into `Parakeet.app`:** Port `0.5s` cadence + `unfixed=5` prefix-lock + `display_unfixed=1` live tail + 2-tier sliding reset + silence-echo guard + comma KO flushing into Swift/MLX for single-model dual EN+KO live captions (`~188 ms` avg, `0/248` fake partial periods, `0` KO flickers).
+1. **Ship `v015e-step-001500` into `Parakeet.app`:** Port `0.5s` cadence + `unfixed=5` prefix-lock + `display_unfixed=1` live tail + 2-tier sliding reset + silence-echo guard + comma KO flushing (+ optional session proper-noun hotword carry-forward) into Swift/MLX for single-model dual EN+KO live captions (`~194 ms` avg, `0/248` fake partial periods, `4` EN / `0` KO flickers).
 2. **Scaled KL-MTP (`50-100k+` clips):** Train the 1-layer `17.83M` MTP head with logit KL on a much larger diverse audio mix to push unseen acceptance above `60%` for true `1.5-2.0x` M4 Pro decode acceleration.
