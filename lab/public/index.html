@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Parakeet Lab</title>
-  <link rel="stylesheet" href="/tokens.css">
-  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/tokens.css?v=20261229b">
+  <link rel="stylesheet" href="/app.css?v=20261229b">
 </head>
 <body>
   <div class="shell details" id="shell" data-compare="single">
@@ -39,7 +39,7 @@
       <section class="viewer" aria-label="Video">
         <div class="screen">
           <div class="frame">
-            <video id="video" preload="auto" playsinline src="/media/skydive-clip.mp4"></video>
+            <video id="video" preload="metadata" playsinline webkit-playsinline src="/media/skydive-clip.mp4"></video>
             <div class="caption overlay" id="cap-single" hidden>
               <div class="cap-line ko" lang="ko"><div class="cap-inner"></div></div>
               <div class="cap-line en"><div class="cap-inner"></div></div>
@@ -147,6 +147,6 @@
 
   <div class="menu" id="menu" role="menu" popover></div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261229b"></script>
 </body>
 </html>

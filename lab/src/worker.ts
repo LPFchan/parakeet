@@ -13,12 +13,14 @@ const HTML_SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
 };
 
-function withSecurityHeaders(res: Response, isHtml: boolean): Response {
+function withSecurityHeaders(res: Response, isHtml: boolean, noStore: boolean): Response {
   const headers = new Headers(res.headers);
   if (isHtml) {
     for (const [k, v] of Object.entries(HTML_SECURITY_HEADERS)) {
       headers.set(k, v);
     }
+  }
+  if (noStore) {
     headers.set("Cache-Control", "no-store");
   }
   return new Response(res.body, {
@@ -163,6 +165,7 @@ export default {
     const assetRes = await env.ASSETS.fetch(request);
     const contentType = assetRes.headers.get("Content-Type") || "";
     const isHtml = contentType.includes("text/html") || path === "/" || path.endsWith(".html");
-    return withSecurityHeaders(assetRes, isHtml);
+    const noStore = isHtml || path.endsWith(".js") || path.endsWith(".css");
+    return withSecurityHeaders(assetRes, isHtml, noStore);
   },
 };

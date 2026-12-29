@@ -5,6 +5,8 @@
   const ZOOM_MIN = 4, ZOOM_MAX = 240; // px per second
   const STORAGE_KEY = "parakeet-lab:state:v1";
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const css = getComputedStyle(document.documentElement);
   const spring = css.getPropertyValue("--spring").trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -921,10 +923,16 @@
 
   // ---------- transport ----------
 
+  // On iOS Safari, setting video.currentTime on a cold/unplayed <video> before
+  // playback starts can lock AVPlayer's clock state (paused stays true /
+  // currentTime freezes while audio+video play). Defer the initial seek until
+  // playback is actually rolling.
   let pendingSeekSec = null;
+  let hasPlayedOnce = false;
 
   function applyPendingSeek() {
     if (pendingSeekSec == null || els.video.readyState < 1) return;
+    if (isIOS && !hasPlayedOnce) return;
     const target = pendingSeekSec;
     pendingSeekSec = null;
     try { els.video.currentTime = target; } catch {}
@@ -933,7 +941,7 @@
   function seekTo(ms) {
     state.currentMs = clamp(ms, 0, state.durationMs);
     const sec = state.currentMs / 1000;
-    if (els.video.readyState < 1) {
+    if (els.video.readyState < 1 || (isIOS && !hasPlayedOnce)) {
       pendingSeekSec = sec;
     } else {
       pendingSeekSec = null;
@@ -958,8 +966,15 @@
   function togglePlay() {
     if (els.video.paused) {
       const p = els.video.play();
-      if (p && typeof p.then === "function") p.then(syncPlayButton, syncPlayButton);
-      else syncPlayButton();
+      const onStarted = () => {
+        if (!els.video.paused && els.video.readyState >= 2) {
+          hasPlayedOnce = true;
+          applyPendingSeek();
+        }
+        syncPlayButton();
+      };
+      if (p && typeof p.then === "function") p.then(onStarted, syncPlayButton);
+      else onStarted();
     } else {
       els.video.pause();
       syncPlayButton();
@@ -1026,9 +1041,12 @@
 
   function syncFromVideo() {
     syncPlayButton();
+    if (isIOS && !hasPlayedOnce && !els.video.paused && els.video.readyState >= 2 && els.video.currentTime > 0) {
+      hasPlayedOnce = true;
+    }
     if (pendingSeekSec != null) {
-      if (els.video.readyState >= 1) applyPendingSeek();
-      return;
+      if ((!isIOS || hasPlayedOnce) && els.video.readyState >= 1) applyPendingSeek();
+      else return;
     }
     if (!els.video.paused && !state.scrubbing) {
       const nextMs = Math.round(els.video.currentTime * 1000);
@@ -1160,6 +1178,12 @@
       state.scrubbing = false;
       syncPlayButton();
     };
+    const onPlaying = () => {
+      state.scrubbing = false;
+      hasPlayedOnce = true;
+      applyPendingSeek();
+      syncPlayButton();
+    };
     const onPause = () => {
       syncPlayButton();
       saveStateNow();
@@ -1167,7 +1191,7 @@
     els.video.addEventListener("loadedmetadata", applyPendingSeek);
     els.video.addEventListener("canplay", applyPendingSeek);
     els.video.addEventListener("play", onPlay);
-    els.video.addEventListener("playing", onPlay);
+    els.video.addEventListener("playing", onPlaying);
     els.video.addEventListener("pause", onPause);
     els.video.addEventListener("ended", onPause);
     els.video.addEventListener("timeupdate", () => {
