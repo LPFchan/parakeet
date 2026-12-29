@@ -291,9 +291,11 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--model-id", default="qwen3-asr-0.6b-v015a-dual-locked")
     ap.add_argument("--model-label", default="Qwen3-ASR 0.6B v015a (Dual+PrefixLock)")
+    ap.add_argument("--chunk-s", type=float, default=CHUNK_S, help="Audio cadence in seconds (e.g. 0.5 or 1.0)")
     ap.add_argument("--prefix-lock", action="store_true")
     ap.add_argument("--unfixed-chunks", type=int, default=2)
     ap.add_argument("--unfixed-tokens", type=int, default=5)
+    ap.add_argument("--strip-partial-period", action="store_true", help="Strip unconfirmed trailing periods from partials and avoid locking trailing periods near the tail")
     ap.add_argument("--flush-comma", action="store_true", help="Flush KO on locked comma clauses (>= min-comma-words)")
     ap.add_argument("--min-comma-words", type=int, default=5)
     args = ap.parse_args()
@@ -377,7 +379,8 @@ def main():
         committed_ko_toks.extend(ko_toks[:k_tok])
 
     cursor = 0
-    chunk_n = int(SR * CHUNK_S)
+    chunk_n = int(SR * args.chunk_s)
+    stale_limit = max(2, int(round(2.0 / args.chunk_s)))
 
     while cursor < len(wav):
         next_cursor = min(len(wav), cursor + chunk_n)
@@ -409,6 +412,9 @@ def main():
             if passes >= args.unfixed_chunks and len(en_body) > len(locked_en_toks) + args.unfixed_tokens:
                 raw_cut = min(len(en_body) - args.unfixed_tokens, len(locked_en_toks) + 14)
                 clean_cut = eng.word_boundary_cut(en_body, len(locked_en_toks), raw_cut)
+                if args.strip_partial_period:
+                    while clean_cut > len(locked_en_toks) and eng.tok.decode([en_body[clean_cut - 1]], skip_special_tokens=True).strip().endswith((".", "…", "。")):
+                        clean_cut -= 1
                 if clean_cut > len(locked_en_toks):
                     locked_en_toks = en_body[:clean_cut]
 
@@ -476,7 +482,7 @@ def main():
             else:
                 stale = 0
 
-        if passes > 1 and (stale >= 2 or len(audio) >= int(LONGEST_S * SR)):
+        if passes > 1 and (stale >= stale_limit or len(audio) >= int(LONGEST_S * SR)):
             rem_en = " ".join(en_clauses[len(committed_en_clauses):]).strip()
             if rem_en or (not committed_ko_toks and en_text):
                 if rem_en:
@@ -500,6 +506,8 @@ def main():
                 rem_en_partial = locked_text
             else:
                 rem_en_partial = ""
+            if args.strip_partial_period and rem_en_partial:
+                rem_en_partial = re.sub(r"[.。…]+$", "", rem_en_partial).strip()
             if rem_en_partial and (not shown_en or (len(rem_en_partial) > len(shown_en) and rem_en_partial.startswith(shown_en))):
                 shown_en = rem_en_partial
                 record("en", "partial", rem_en_partial, en_ms, audio_ms)
