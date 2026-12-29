@@ -4,9 +4,9 @@
 
 - Last updated: 2026-12-29
 - Overall posture: `active`
-- Current focus: Completed `v015-0.6B` single-pass dual-output (`{src}\n{tgt}`) training, M4 Pro 1× real-time audition on `parakeet-lab.lost.plus`, and 1-layer MTP drafter profiling (`RSH-20261228-001`) alongside multimodal vision grafting (`RSH-20261208-001`).
+- Current focus: Completed `v015c-step-000500` single-pass dual-output (`{src}\n{tgt}`) training on the full `v014` corpus (`FLEURS-30` + `v013` 86.7k + `tech-en-ko`) with `Dual+PrefixLock+CommaFlush` M4 Pro 1× real-time audition (`0/0` flickers, `257.0 ms` avg, `668 ms` max, `OpenAI`/`ChatGPT`/`SkyDive`/`2048` clean; `RSH-20261228-001`) alongside multimodal vision grafting (`RSH-20261208-001`).
 - Highest-priority blocker: None.
-- Next operator decision needed: Whether to integrate `v015a-step-000500` (single-pass dual + rolling spec + sentence-gated forced KO prefix) into `Parakeet.app`, run a scaled `v015c`/KL-MTP pass on `gpu01`, or clean up `gpu01`.
+- Next operator decision needed: Whether to integrate `v015c-step-000500` (`Dual+PrefixLock+CommaFlush`) into `Parakeet.app`, run a scaled KL-MTP drafter on `gpu01` using the unified corpus, or clean up `gpu01`.
 - Related decisions: None yet.
 
 ## Current State Summary

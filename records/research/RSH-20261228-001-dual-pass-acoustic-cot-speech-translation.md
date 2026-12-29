@@ -1,10 +1,10 @@
 # RSH-20261228-001: Single-Pass Dual-Output Acoustic Chain-of-Thought (`v015-0.6B`)
 
 Opened: 2026-12-28 23-54-00 KST  
-Updated: 2026-12-29 05-05-00 KST  
+Updated: 2026-12-29 16-12-00 KST  
 Recorded by agent: gemini-4-neon  
 Related records: `RSH-20261208-001`  
-Training runs: `v015a-dual-q14kd` (GPU 0), `v015b-dual-q14kd-stab` (GPU 1), and `v015a-0500-mtp` on `gpu01` (2x RTX 3090)
+Training runs: `v015a-dual-q14kd`, `v015b-dual-q14kd-stab`, `v015a-0500-mtp`, and **`v015c-dual-q14kd-ddp`** (exact `v014` corpus: `FLEURS-30` + `v013` 86.7k + `tech-en-ko`) on `gpu01` (2x RTX 3090)
 
 ## Question
 
@@ -62,7 +62,8 @@ Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `8
 | `v014-0.6b-q14kd-gated` (`c490c91`) | 2 passes, gated+spec | `247.1 ms` | `243.0 ms` | `265.5 ms` | `856 ms` | `99` | **`0`** | `1,577` | `0 / 2 / 0` |
 | `v015a-dual` (1st run, no KO prefix reuse) | **1 pass**, dual+spec | `305.9 ms` | `232.0 ms` | `662.5 ms` | `1,060+ ms` | `17` | **`0`** | `1,232` | `2 / 3 / 3` |
 | `v015a-dual` (forced KO prefix) | **1 pass**, dual+spec | `272.1 ms` | `231.3 ms` | `453.0 ms` | `873 ms` | `93` | **`0`** | `1,467` | `2 / 3 / 2` (+ `Skydiv Live`) |
-| **`v015a-dual-locked` (PrefixLock, live)** | **1 pass**, dual+PrefixLock | **`234.9 ms`** | **`197.1 ms`** | **`408.7 ms`** | **`825 ms`** | **`0`** | **`0`** | **`1,458`** | **`2 / 3 / 2`** (+ `Skydiv Live`) |
+| `v015a-dual-locked` (PrefixLock+Comma) | **1 pass**, dual+PrefixLock+Comma | `249.7 ms` | `200.1 ms` | `402.3 ms` | `774 ms` | **`0`** | **`0`** | `1,761` | `2 / 3 / 2` (+ `Skydiv Live`) |
+| **`v015c-dual-locked` (`v014` corpus + PrefixLock+Comma, live)** | **1 pass**, dual+PrefixLock+Comma | **`257.0 ms`** | **`207.0 ms`** | **`410.9 ms`** | **`668 ms`** | **`0`** | **`0`** | **`1,651`** | **`2 / 3 / 6`** (`2048` & `Skydive lives` restored!) |
 
 *(Note: `EN flk` in the table uses exact partial prefix-break count across all 4 traces for apples-to-apples comparison.)*
 
@@ -70,6 +71,26 @@ Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `8
 - **Qwen3 BPE merged newline tokens:** `".\n"` (`624`), `"?\n"` (`5267`), and `"!\n"` (`4894`) are single merged BPE tokens rather than `.` + `198`. Stopping EN mid-sentence passes on `nl_tok_ids = {i | "\n" in decode([i])}` handles all of them cleanly.
 - **Qwen3-ASR official hard-prefix rollback (`--prefix-lock`, `unfixed_chunks=2, unfixed_tokens=5`):** Breaking down the `93` EN flickers in raw `v015a-dual` showed `71` (`76%`) were fake trailing `.`/`...` on unfinished chunks and `8` were cut-off boundary words. Hard-locking `en_tokens[:-5]` on word boundaries as a forced prompt prefix (plus a 4-36 token anti-loop guard and per-step lock cap to prevent silence repetition loops) and displaying only the locked monotonic prefix cuts **both EN and KO flickers to `0` / `0`** (zero partial-to-partial and zero partial-to-final revisions) while lowering latency to **`234.9 ms`** avg (**`197.1 ms`** EN, **`408.7 ms`** KO, **`825 ms`** max) with zero retraining.
 - **Same-KV-cache forced KO prefix reuse:** Mid-sentence passes stop at `\n` using rolling speculative prefill verify (`231.3 ms` avg — faster than `v014-gated`). Once an EN sentence ends with `.?!` and stabilizes across 2 passes, feeding `[sep_tok] + committed_ko_tokens` in one parallel step inside the **exact same KV cache** skips both audio re-prefill and re-decoding already-committed Korean sentences, cutting KO pass latency from `662.5 ms -> 453.0 ms`, max latency to `873 ms`, and expanding full 3-minute Korean coverage from `1,232 -> 1,467` chars at **`0` KO flickers**.
+
+- **Clause-level comma KO flushing (`--flush-comma --min-comma-words 5`):** Conversational English demos string 30-50 word run-on sentences across commas, creating 10-14 s Korean gaps under period-only flushing. Trimming EN cleanly at locked commas (`>= 5` words) and reusing the pass's audio embeddings cuts Korean lag to **`3.1 s` median / `6.7 s` max** (`52` KO commits) while preserving `0` EN / `0` KO flickers.
+
+### 2b. `v015c` (`2x 3090 DDP`, Exact `v014` Corpus = `FLEURS-30` + `v013` 86.7k + `574` Tech Clips)
+
+Auditioning `v015a` vs `v014-0.6b-q14kd` exposed an English ASR regression (`2048 -> twenty-four? Eight`, `17 times -> seventeen times`, `SkyDive lives -> Skydiv Live's`) caused by training `v015a` on only 10 FLEURS languages without `v013`'s 86.7k conversational/punctuated clips.
+
+Matching `v014`'s full corpus on `gpu01` (`79,727` `FLEURS-30` clips across `552` pairs + all `86,734` `v013` clips compressed to `3.0 GB` 48 kbps Opus + `574` tech clips; 2x 3090 DDP, `2,500` steps in `138.8 min`, `3.29 s/step`, `13.5 GB` peak VRAM/GPU):
+
+| `v015c` Checkpoint | `en->ko` | `ja->ko` | `zh->ko` | `ko->en` | **Core-4 mean** | `src_chrf` | Noise | Split |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`v015c-step-000500` (winner)** | **`29.1`** | `23.8` | `21.8` | **`50.8`** | `31.38` | **`88.00`** | `0/12` | `160/160` |
+| `v015c-step-001000` | `28.4` | `23.9` | `23.7` | `49.9` | `31.48` | `88.20` | `0/12` | `160/160` |
+| `v015c-step-001500` | `28.3` | `23.4` | `21.7` | `49.1` | `30.62` | `87.80` | `0/12` | `160/160` |
+| `v015c-step-002000` | `28.5` | `22.8` | `22.3` | `50.5` | `31.02` | `88.35` | `0/12` | `160/160` |
+| `v015c-step-002500` | `27.9` | `23.2` | `21.2` | `50.2` | `30.62` | `88.20` | `0/12` | `160/160` |
+
+**Why `v015c-step-000500` is the best overall checkpoint:**
+- Source ASR `src_chrf` rose from `87.33` (`v015a`) to **`88.00`** (`+0.67`), restoring **`2048`**, **`Skydive lives right here`**, and **`Hey, Skydive`** in live 1x real-time Skydive playback (while later `v015c` steps drifted back from `OpenAI` to Hangul `오픈아이`).
+- Eliminated `v015a`'s Chinese token leakage (`其中之一`) and tripled unseen `SkyDive` preservation in Korean (`2 -> 6` hits alongside `2` `OpenAI` and `3` `ChatGPT`), while cutting worst-case M4 Pro pass latency to **`668 ms`** (`257.0 ms` avg, `0/0` flickers).
 
 ### 3. 1-Layer `17.83M` MTP Drafter (`k=3`) — Honest Negative Result & Hardware Physics
 
@@ -84,10 +105,10 @@ To test whether Multi-Token Prediction (MTP) could further speed up dual-pass de
 
 ## Artifacts & Storage
 
-- **Live Lab audition:** `https://parakeet-lab.lost.plus` (`qwen3-asr-0.6b-v015a-dual`, `qwen3-asr-0.6b-v014-q14kd-gated`, `qwen3-asr-0.6b-v014-q14kd`).
+- **Live Lab audition:** `https://parakeet-lab.lost.plus` (`qwen3-asr-0.6b-v015c-dual-locked`, `qwen3-asr-0.6b-v015a-dual-locked`, `qwen3-asr-0.6b-v015a-dual`, `qwen3-asr-0.6b-v014-q14kd-gated`, `qwen3-asr-0.6b-v014-q14kd`).
 - **Capture script:** `scripts/audition/run_v015_dual_capture.py`.
-- **Backups on `grimoire`:** `~/models/stt/v015/runs/v015a-step-000500-lora`, `~/models/stt/v015/runs/v015a-0500-merged`, `~/models/stt/v015/runs/mtp-v015a-0500.safetensors`.
-- **MLX 8-bit model on `yeowoolmac`:** `~/parakeet-audition/models/Qwen3-ASR-0.6B-v015a-0500-8bit` (+ parked `mtp.safetensors`).
+- **Backups on `grimoire`:** `~/models/stt/v015/runs/v015c-step-000500-lora`, `~/models/stt/v015/runs/v015c-0500-merged`, `~/models/stt/v015/runs/v015a-step-000500-lora`, `~/models/stt/v015/runs/v015a-0500-merged`, `~/models/stt/v015/runs/mtp-v015a-0500.safetensors`.
+- **MLX 8-bit models on `yeowoolmac`:** `~/parakeet-audition/models/Qwen3-ASR-0.6B-v015c-0500-8bit` (recommended) and `Qwen3-ASR-0.6B-v015a-0500-8bit` (+ parked `mtp.safetensors`).
 - **Borrowed training host (`gpu01`):** `/root/v015/` (all scripts, logs, 10 checkpoints, eval JSONs; ready for cleanup or follow-up runs).
 
 ## Next Options
