@@ -61,12 +61,14 @@ Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `8
 | `v014-0.6b-q14kd` (baseline) | 2 passes (EN + KO) | `434.9 ms` | `387.9 ms` | `482.8 ms` | `994 ms` | `103` | `119` | `1,500` | `0 / 0 / 0` |
 | `v014-0.6b-q14kd-gated` (`c490c91`) | 2 passes, gated+spec | `247.1 ms` | `243.0 ms` | `265.5 ms` | `856 ms` | `99` | **`0`** | `1,577` | `0 / 2 / 0` |
 | `v015a-dual` (1st run, no KO prefix reuse) | **1 pass**, dual+spec | `305.9 ms` | `232.0 ms` | `662.5 ms` | `1,060+ ms` | `17` | **`0`** | `1,232` | `2 / 3 / 3` |
-| **`v015a-dual` (forced KO prefix, live)** | **1 pass**, dual+spec | **`272.1 ms`** | **`231.3 ms`** | **`453.0 ms`** | **`873 ms`** | **`93`** | **`0`** | **`1,467`** | **`2 / 3 / 2`** (+ `Skydiv Live`) |
+| `v015a-dual` (forced KO prefix) | **1 pass**, dual+spec | `272.1 ms` | `231.3 ms` | `453.0 ms` | `873 ms` | `93` | **`0`** | `1,467` | `2 / 3 / 2` (+ `Skydiv Live`) |
+| **`v015a-dual-locked` (PrefixLock, live)** | **1 pass**, dual+PrefixLock | **`234.9 ms`** | **`197.1 ms`** | **`408.7 ms`** | **`825 ms`** | **`0`** | **`0`** | **`1,458`** | **`2 / 3 / 2`** (+ `Skydiv Live`) |
 
 *(Note: `EN flk` in the table uses exact partial prefix-break count across all 4 traces for apples-to-apples comparison.)*
 
 **Key inference mechanics (`scripts/audition/run_v015_dual_capture.py`):**
 - **Qwen3 BPE merged newline tokens:** `".\n"` (`624`), `"?\n"` (`5267`), and `"!\n"` (`4894`) are single merged BPE tokens rather than `.` + `198`. Stopping EN mid-sentence passes on `nl_tok_ids = {i | "\n" in decode([i])}` handles all of them cleanly.
+- **Qwen3-ASR official hard-prefix rollback (`--prefix-lock`, `unfixed_chunks=2, unfixed_tokens=5`):** Breaking down the `93` EN flickers in raw `v015a-dual` showed `71` (`76%`) were fake trailing `.`/`...` on unfinished chunks and `8` were cut-off boundary words. Hard-locking `en_tokens[:-5]` on word boundaries as a forced prompt prefix (plus a 4-36 token anti-loop guard and per-step lock cap to prevent silence repetition loops) and displaying only the locked monotonic prefix cuts **both EN and KO flickers to `0` / `0`** (zero partial-to-partial and zero partial-to-final revisions) while lowering latency to **`234.9 ms`** avg (**`197.1 ms`** EN, **`408.7 ms`** KO, **`825 ms`** max) with zero retraining.
 - **Same-KV-cache forced KO prefix reuse:** Mid-sentence passes stop at `\n` using rolling speculative prefill verify (`231.3 ms` avg — faster than `v014-gated`). Once an EN sentence ends with `.?!` and stabilizes across 2 passes, feeding `[sep_tok] + committed_ko_tokens` in one parallel step inside the **exact same KV cache** skips both audio re-prefill and re-decoding already-committed Korean sentences, cutting KO pass latency from `662.5 ms -> 453.0 ms`, max latency to `873 ms`, and expanding full 3-minute Korean coverage from `1,232 -> 1,467` chars at **`0` KO flickers**.
 
 ### 3. 1-Layer `17.83M` MTP Drafter (`k=3`) — Honest Negative Result & Hardware Physics
