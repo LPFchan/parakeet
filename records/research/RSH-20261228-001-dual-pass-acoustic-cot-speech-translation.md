@@ -63,7 +63,8 @@ Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `8
 | `v015a-dual` (1st run, no KO prefix reuse) | **1 pass**, dual+spec | `305.9 ms` | `232.0 ms` | `662.5 ms` | `1,060+ ms` | `17` | **`0`** | `1,232` | `2 / 3 / 3` |
 | `v015a-dual` (forced KO prefix) | **1 pass**, dual+spec | `272.1 ms` | `231.3 ms` | `453.0 ms` | `873 ms` | `93` | **`0`** | `1,467` | `2 / 3 / 2` (+ `Skydiv Live`) |
 | `v015a-dual-locked` (PrefixLock+Comma) | **1 pass**, dual+PrefixLock+Comma | `249.7 ms` | `200.1 ms` | `402.3 ms` | `774 ms` | **`0`** | **`0`** | `1,761` | `2 / 3 / 2` (+ `Skydiv Live`) |
-| **`v015c-dual-locked` (`v014` corpus + PrefixLock+Comma, live)** | **1 pass**, dual+PrefixLock+Comma | **`257.0 ms`** | **`207.0 ms`** | **`410.9 ms`** | **`668 ms`** | **`0`** | **`0`** | **`1,651`** | **`2 / 3 / 6`** (`2048` & `Skydive lives` restored!) |
+| `v015c-dual-locked` (before sliding reset) | **1 pass**, dual+PrefixLock+Comma | `257.0 ms` | `207.0 ms` | `410.9 ms` | **`668 ms`** | **`0`** | **`0`** | `1,651` | `2 / 3 / 6` (`2048` & `Skydive lives` restored!) |
+| **`v015c-dual-locked` (+ 2-tier sliding reset, live)** | **1 pass**, dual+PrefixLock+Comma+Slide | **`228.6 ms`** | **`180.3 ms`** | **`387.0 ms`** | `681 ms` | **`0`** | **`0`** | **`1,714`** | `2 / 1 / 4` (0 mid-sentence 28s cuts; `max_aud=21.7s`) |
 
 *(Note: `EN flk` in the table uses exact partial prefix-break count across all 4 traces for apples-to-apples comparison.)*
 
@@ -73,6 +74,7 @@ Converted `v015a-step-000500` to MLX 8-bit (`Qwen3-ASR-0.6B-v015a-0500-8bit`, `8
 - **Same-KV-cache forced KO prefix reuse:** Mid-sentence passes stop at `\n` using rolling speculative prefill verify (`231.3 ms` avg — faster than `v014-gated`). Once an EN sentence ends with `.?!` and stabilizes across 2 passes, feeding `[sep_tok] + committed_ko_tokens` in one parallel step inside the **exact same KV cache** skips both audio re-prefill and re-decoding already-committed Korean sentences, cutting KO pass latency from `662.5 ms -> 453.0 ms`, max latency to `873 ms`, and expanding full 3-minute Korean coverage from `1,232 -> 1,467` chars at **`0` KO flickers**.
 
 - **Clause-level comma KO flushing (`--flush-comma --min-comma-words 5`):** Conversational English demos string 30-50 word run-on sentences across commas, creating 10-14 s Korean gaps under period-only flushing. Trimming EN cleanly at locked commas (`>= 5` words) and reusing the pass's audio embeddings cuts Korean lag to **`3.1 s` median / `6.7 s` max** (`52` KO commits) while preserving `0` EN / `0` KO flickers.
+- **2-tier sliding buffer reset (`SLIDE_SENT_S=18.0`, `SLIDE_COMMA_S=23.0`):** Previously, resets only fired when zero uncommitted trailing words remained past 22s, so nonstop speech slammed into the 28s wall mid-sentence (`natural language was. Another one`, `We're really. Excited about skydiving!`). Sliding on any sentence end past `18s` (or comma fallback past `23s`) and carrying forward the quietest-RMS-snapped audio tail of the next clause keeps `max_aud = 21.7s`, eliminates the 28s mid-sentence cuts, and drops average pass latency from `257.0 ms -> 228.6 ms` (`180.3 ms` EN, `387.0 ms` KO) at `0/0` flickers.
 
 ### 2b. `v015c` (`2x 3090 DDP`, Exact `v014` Corpus = `FLEURS-30` + `v013` 86.7k + `574` Tech Clips)
 

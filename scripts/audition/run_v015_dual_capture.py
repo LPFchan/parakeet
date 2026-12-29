@@ -19,7 +19,30 @@ from mlx_audio.stt.utils import load_model
 SR = 16_000
 CHUNK_S = 1.0
 LONGEST_S = 28.0
-NEAR_LIMIT_S = 22.0
+SLIDE_SENT_S = 18.0
+SLIDE_COMMA_S = 23.0
+
+
+def find_quiet_cut(audio: np.ndarray, est_sample: int, half_win_s: float = 0.45, frame_ms: int = 40) -> int:
+    """Snap a boundary cut to the quietest 40ms frame near est_sample."""
+    n = len(audio)
+    frame = max(1, int(SR * frame_ms / 1000))
+    hop = max(1, frame // 2)
+    if n <= frame:
+        return max(0, min(n, est_sample))
+    half_win = int(SR * half_win_s)
+    lo = max(0, est_sample - half_win)
+    hi = min(n - frame, est_sample + half_win)
+    if hi <= lo:
+        return max(0, min(n, est_sample))
+    best_pos, best_rms = est_sample, float("inf")
+    for pos in range(lo, hi + 1, hop):
+        seg = audio[pos : pos + frame]
+        rms = float(np.mean(seg * seg))
+        if rms < best_rms:
+            best_rms = rms
+            best_pos = pos + frame
+    return max(0, min(n, best_pos))
 
 
 def split_clauses(text: str, flush_comma: bool = False, min_comma_words: int = 5) -> list[str]:
@@ -323,10 +346,11 @@ def main():
     shown_en = ""
     stale = 0
     passes = 0
+    last_commit_audio_samples = 0
 
-    def reset_utt():
-        nonlocal audio, prev_en_toks, locked_en_toks, prev_en_clauses, committed_en_clauses, committed_ko_toks, last_ko_emitted, shown_en, stale, passes
-        audio = np.empty(0, dtype=np.float32)
+    def reset_utt(keep_audio: np.ndarray | None = None):
+        nonlocal audio, prev_en_toks, locked_en_toks, prev_en_clauses, committed_en_clauses, committed_ko_toks, last_ko_emitted, shown_en, stale, passes, last_commit_audio_samples
+        audio = keep_audio if (keep_audio is not None and len(keep_audio) > 0) else np.empty(0, dtype=np.float32)
         prev_en_toks = []
         locked_en_toks = []
         prev_en_clauses = []
@@ -336,6 +360,7 @@ def main():
         shown_en = ""
         stale = 0
         passes = 0
+        last_commit_audio_samples = 0
 
     def emit_ko_dedup(text: str, ko_toks: list[int], pass_ms: int, audio_ms: int, is_comma: bool):
         nonlocal last_ko_emitted
@@ -424,10 +449,27 @@ def main():
             emit_ko_dedup(ko_new_text, ko_new_toks, total_ms, audio_ms, is_comma=is_comma)
             stale = 0
             mx.clear_cache()
-            # Only reset utterance on a real sentence boundary (not mid-sentence comma!)
-            if (not is_comma) and len(audio) >= int(NEAR_LIMIT_S * SR) and len(committed_en_clauses) == len(en_clauses):
-                reset_utt()
+            # 2-tier sliding window reset: prefer sentence boundaries (>=18s), fall back to commas (>=23s),
+            # carrying forward only the quiet-snapped audio tail of any uncommitted next clause.
+            rem_clauses = en_clauses[len(committed_en_clauses) :]
+            rem_words = len(" ".join(rem_clauses).split())
+            commit_words = max(1, len(commit_en.split()))
+            span = max(1, len(audio) - last_commit_audio_samples)
+            should_slide = (
+                ((not is_comma) and len(audio) >= int(SLIDE_SENT_S * SR))
+                or (is_comma and len(audio) >= int(SLIDE_COMMA_S * SR))
+            )
+            if should_slide:
+                if rem_words == 0:
+                    reset_utt()
+                else:
+                    prop_tail = span * (rem_words / (commit_words + rem_words))
+                    est_tail = int(np.clip(prop_tail, 0.35 * SR, min(4.5 * SR, span * 0.85)))
+                    cut = find_quiet_cut(audio, len(audio) - est_tail)
+                    reset_utt(keep_audio=audio[cut:].copy())
                 continue
+            est_tail = int(min(span * 0.85, rem_words / 3.2 * SR)) if rem_words else 0
+            last_commit_audio_samples = max(last_commit_audio_samples, len(audio) - est_tail)
         else:
             if passes > 1 and en_text == " ".join(prev_en_clauses):
                 stale += 1
