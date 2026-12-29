@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Genuine 1x real-time single-pass dual (EN + KO) audition capture for Parakeet v015-0.6B on MLX.
 
-Supports two EN modes on the exact same single 0.6B model:
-  - Default (speculative rolling): verifies previous EN tokens softly & displays raw live partials.
-  - --prefix-lock (Qwen3-ASR official rollback): hard-locks `en_tokens[:-unfixed_tokens]` as a forced
-    prompt prefix after `unfixed_chunks` warm-up chunks and displays only the strictly-monotonic locked
-    prefix -> 0 EN flickers AND 0 KO flickers without any retraining!
+Supports:
+  - --prefix-lock (Qwen3-ASR official rollback): hard-locks `en_tokens[:-unfixed_tokens]` on word
+    boundaries after `unfixed_chunks` warm-up chunks -> 0 EN flickers AND 0 KO flickers.
+  - --flush-comma: flushes Korean translation on clause-ending commas (with >= min_comma_words words)
+    in addition to sentence-end `.?!`, reusing already-computed audio embeddings and cleanly encoding
+    `committed_en + "\n" + committed_ko` so long run-on speech gets responsive Korean without waiting
+    10+ seconds for a period.
 """
 import argparse, json, re, time
 from pathlib import Path
@@ -20,15 +22,23 @@ LONGEST_S = 28.0
 NEAR_LIMIT_S = 22.0
 
 
-def split_sentences(text: str) -> list[str]:
+def split_clauses(text: str, flush_comma: bool = False, min_comma_words: int = 5) -> list[str]:
     out, start, n = [], 0, len(text)
     for i, c in enumerate(text):
-        if c in ".?!。？！":
-            nxt = text[i + 1] if i + 1 < n else None
-            if not c.isascii() or nxt == " " or (nxt is None and i > 0 and text[i - 1].isalpha()):
-                seg = text[start : i + 1].strip()
-                if seg:
-                    out.append(seg)
+        nxt = text[i + 1] if i + 1 < n else None
+        is_sent = c in ".?!。？！" and (
+            not c.isascii() or nxt == " " or (nxt is None and i > 0 and text[i - 1].isalpha())
+        )
+        is_comma = flush_comma and c in ",;:" and (nxt == " " or nxt is None)
+        if is_sent:
+            seg = text[start : i + 1].strip()
+            if seg:
+                out.append(seg)
+            start = i + 1
+        elif is_comma:
+            seg = text[start : i + 1].strip()
+            if len(seg.split()) >= min_comma_words:
+                out.append(seg)
                 start = i + 1
     rem = text[start:].strip()
     if rem:
@@ -36,25 +46,29 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+def is_clause_end(seg: str, flush_comma: bool = False) -> bool:
+    if not seg:
+        return False
+    if seg[-1] in ".?!。？！":
+        return True
+    return flush_comma and seg[-1] in ",;:"
+
+
 def locked_kind(text: str) -> str:
-    return "final" if (text and text[-1] in ".?!。？！") else "fragment"
+    return "final" if (text and text[-1] in ".?!。？！,") else "fragment"
 
 
 def trim_repeat_loop(toks: list[int], min_base: int = 0) -> tuple[list[int], bool]:
-    """Detect if the newly appended tail (past min_base) repeated an earlier 6..32-token span."""
     n = len(toks)
-    # Check immediate adjacent repeat of period p (4..36 tokens)
     for p in range(4, min(37, n // 2 + 1)):
         if n - p >= min_base and toks[n - p :] == toks[n - 2 * p : n - p]:
             return toks[: n - p], True
-    # Check if the last 8 tokens appeared anywhere earlier in toks
     win = 8
     if n >= max(min_base + win, win * 2):
         tail = toks[n - win :]
         for i in range(0, n - win * 2 + 1):
             if toks[i : i + win] == tail:
-                cut = max(min_base, n - win)
-                return toks[:cut], True
+                return toks[: max(min_base, n - win)], True
     return toks, False
 
 
@@ -85,7 +99,7 @@ class DualV015Engine:
             [self.tok.encode(f"language Auto->{target_lang}<asr_text>", add_special_tokens=False)],
             dtype=mx.int32,
         )
-        _ = self.decode_pass(np.zeros(SR, dtype=np.float32), [], decode_ko=True)
+        _ = self.encode_and_decode_en(np.zeros(SR, dtype=np.float32), [])
         mx.clear_cache()
 
     def decode_tokens(self, toks: list[int]) -> str:
@@ -125,17 +139,14 @@ class DualV015Engine:
                 return k
         return len(tokens)
 
-    def decode_pass(
+    def encode_and_decode_en(
         self,
         audio: np.ndarray,
         draft_en_tokens: list[int],
         forced_en_prefix: list[int] | None = None,
-        decode_ko: bool = False,
-        forced_ko_tokens: list[int] | None = None,
         max_en_tokens: int = 160,
-        max_ko_new_tokens: int = 120,
     ):
-        """One pass: hard-force `forced_en_prefix`, speculatively verify remaining EN draft, then optionally decode new KO."""
+        """Encode audio once and decode EN up to newline; returns prompt_embeds so KO reuses it with 0 audio re-encode."""
         t0 = time.perf_counter()
         feats, fmask, n_aud = self.model._preprocess_audio(audio)
         base_ids = self.model._build_prompt(n_aud, None, None)
@@ -155,9 +166,6 @@ class DualV015Engine:
             tail_draft = clean_draft
 
         prefill_toks = forced + tail_draft
-        nl_tok_seen = None
-        hit_eos = False
-
         if prefill_toks:
             pref_arr = mx.array([prefill_toks], dtype=mx.int32)
             pref_embeds = self.model.model.embed_tokens(pref_arr)
@@ -191,25 +199,18 @@ class DualV015Engine:
             next_tok = int(mx.argmax(logits[0, -1, :]).item())
             en_toks = []
 
-        # Cap EN tokens proportionally to audio duration (~6 tok/sec + 16 slack) to stop silence hallucination loops
         dur_cap = min(max_en_tokens, max(24, int(len(audio) / SR * 6.5) + 18))
         cur = next_tok
         while cur is not None and len(en_toks) < dur_cap:
             if cur in self.eos_ids:
-                hit_eos = True
                 break
             if cur in self.nl_tok_ids:
-                nl_tok_seen = cur
                 en_toks.append(cur)
                 break
             en_toks.append(cur)
             trimmed, looped = trim_repeat_loop(en_toks, min_base=len(forced))
             if looped:
-                drop_n = len(en_toks) - len(trimmed)
                 en_toks = trimmed
-                if drop_n > 0:
-                    for c in cache:
-                        c.trim(drop_n)
                 break
             logits = self.model(mx.array([[cur]], dtype=mx.int32), cache=cache)
             cur = int(mx.argmax(logits[0, -1, :]).item())
@@ -217,27 +218,47 @@ class DualV015Engine:
         en_ms = int(round((time.perf_counter() - t0) * 1000))
         en_raw = self.tok.decode(en_toks, skip_special_tokens=True)
         en_text = re.sub(r"\s+", " ", en_raw.split("\n", 1)[0]).strip()
+        return en_text, en_toks, prompt_embeds, en_ms, t0
 
-        ko_new_text = ""
+    def decode_ko_for_prefix(
+        self,
+        prompt_embeds: mx.array,
+        en_prefix_str: str,
+        forced_ko_tokens: list[int] | None = None,
+        t0: float | None = None,
+        max_ko_new_tokens: int = 100,
+    ):
+        """Translate exact committed EN prefix (reusing prompt_embeds, BPE-clean `en_prefix + \\n + committed_ko`)."""
+        if t0 is None:
+            t0 = time.perf_counter()
+        en_nl_toks = self.tok.encode(en_prefix_str.strip() + "\n", add_special_tokens=False)
+        pref_toks = en_nl_toks + [t for t in (forced_ko_tokens or []) if t not in self.eos_ids]
+        pref_embeds = self.model.model.embed_tokens(mx.array([pref_toks], dtype=mx.int32))
+        cache = self.model.make_cache()
+        logits = self.model(None, input_embeddings=mx.concatenate([prompt_embeds, pref_embeds], axis=1), cache=cache)
+        cur = int(mx.argmax(logits[0, -1, :]).item())
         ko_new_toks = []
-        if decode_ko and not hit_eos and en_toks:
-            sep_tok = nl_tok_seen if nl_tok_seen is not None else self.nl_id
-            ko_pref = [sep_tok] + [t for t in (forced_ko_tokens or []) if t not in self.eos_ids]
-            logits = self.model(mx.array([ko_pref], dtype=mx.int32), cache=cache)
+        while cur not in self.eos_ids and len(ko_new_toks) < max_ko_new_tokens:
+            ko_new_toks.append(cur)
+            trimmed_ko, looped_ko = trim_repeat_loop(ko_new_toks, min_base=0)
+            if looped_ko:
+                ko_new_toks = trimmed_ko
+                break
+            logits = self.model(mx.array([[cur]], dtype=mx.int32), cache=cache)
             cur = int(mx.argmax(logits[0, -1, :]).item())
-            while cur not in self.eos_ids and len(ko_new_toks) < max_ko_new_tokens:
-                ko_new_toks.append(cur)
-                trimmed_ko, looped_ko = trim_repeat_loop(ko_new_toks, min_base=0)
-                if looped_ko:
-                    ko_new_toks = trimmed_ko
-                    break
-                logits = self.model(mx.array([[cur]], dtype=mx.int32), cache=cache)
-                cur = int(mx.argmax(logits[0, -1, :]).item())
-            ko_new_text = self.decode_tokens(ko_new_toks)
-
+        ko_new_text = self.decode_tokens(ko_new_toks)
         total_ms = int(round((time.perf_counter() - t0) * 1000))
-        mx.clear_cache()
-        return en_text, en_toks, ko_new_text, ko_new_toks, en_ms, total_ms
+        return ko_new_text, ko_new_toks, total_ms
+
+
+def clean_mid_clause_ko(ko_text: str, is_comma_clause: bool) -> str:
+    """When flushing mid-sentence at a comma, trim any dangling `이건...` fragment after the clause comma."""
+    t = ko_text.strip()
+    if not is_comma_clause or not t:
+        return t
+    if t.endswith(("...", "…")) and "," in t:
+        return t[: t.rfind(",") + 1].strip()
+    return t
 
 
 def main():
@@ -245,11 +266,13 @@ def main():
     ap.add_argument("--wav", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--model-id", default="qwen3-asr-0.6b-v015a-dual")
-    ap.add_argument("--model-label", default="Qwen3-ASR 0.6B v015a (Dual+Spec)")
-    ap.add_argument("--prefix-lock", action="store_true", help="Enable Qwen3-ASR official hard-locked EN prefix rollback + held tail")
-    ap.add_argument("--unfixed-chunks", type=int, default=2, help="Warm-up chunks before locking EN prefix (Qwen default: 2)")
-    ap.add_argument("--unfixed-tokens", type=int, default=5, help="Trailing EN tokens left unlocked for rollback (Qwen default: 5)")
+    ap.add_argument("--model-id", default="qwen3-asr-0.6b-v015a-dual-locked")
+    ap.add_argument("--model-label", default="Qwen3-ASR 0.6B v015a (Dual+PrefixLock)")
+    ap.add_argument("--prefix-lock", action="store_true")
+    ap.add_argument("--unfixed-chunks", type=int, default=2)
+    ap.add_argument("--unfixed-tokens", type=int, default=5)
+    ap.add_argument("--flush-comma", action="store_true", help="Flush KO on locked comma clauses (>= min-comma-words)")
+    ap.add_argument("--min-comma-words", type=int, default=5)
     args = ap.parse_args()
 
     wav, sr = sf.read(args.wav, dtype="float32")
@@ -259,7 +282,9 @@ def main():
     dur_ms = int(round(len(wav) / SR * 1000))
 
     eng = DualV015Engine(args.model)
-    mode_tag = "en+ko-single-pass-dual-prefix-lock" if args.prefix_lock else "en+ko-single-pass-dual-spec"
+    mode_tag = "en+ko-dual-prefix-lock-comma" if (args.prefix_lock and args.flush_comma) else (
+        "en+ko-single-pass-dual-prefix-lock" if args.prefix_lock else "en+ko-single-pass-dual-spec"
+    )
     print(f"[{args.model_id}] ready ({mode_tag}) -> starting 1x real-time playback ({dur_ms/1000:.1f}s)", flush=True)
 
     en_cap, ko_cap = CaptionsState(), CaptionsState()
@@ -291,8 +316,8 @@ def main():
     audio = np.empty(0, dtype=np.float32)
     prev_en_toks: list[int] = []
     locked_en_toks: list[int] = []
-    prev_en_sents: list[str] = []
-    committed_en_sents: list[str] = []
+    prev_en_clauses: list[str] = []
+    committed_en_clauses: list[str] = []
     committed_ko_toks: list[int] = []
     last_ko_emitted = ""
     shown_en = ""
@@ -300,30 +325,31 @@ def main():
     passes = 0
 
     def reset_utt():
-        nonlocal audio, prev_en_toks, locked_en_toks, prev_en_sents, committed_en_sents, committed_ko_toks, last_ko_emitted, shown_en, stale, passes
+        nonlocal audio, prev_en_toks, locked_en_toks, prev_en_clauses, committed_en_clauses, committed_ko_toks, last_ko_emitted, shown_en, stale, passes
         audio = np.empty(0, dtype=np.float32)
         prev_en_toks = []
         locked_en_toks = []
-        prev_en_sents = []
-        committed_en_sents = []
+        prev_en_clauses = []
+        committed_en_clauses = []
         committed_ko_toks = []
         last_ko_emitted = ""
         shown_en = ""
         stale = 0
         passes = 0
 
-    def emit_ko_dedup(text: str, pass_ms: int, audio_ms: int):
+    def emit_ko_dedup(text: str, ko_toks: list[int], pass_ms: int, audio_ms: int, is_comma: bool):
         nonlocal last_ko_emitted
-        t = text.strip()
+        t = clean_mid_clause_ko(text, is_comma)
         if not t:
-            return False
+            return
         if last_ko_emitted and t.startswith(last_ko_emitted):
             t = t[len(last_ko_emitted) :].strip()
         if not t:
-            return False
+            return
         record("ko", locked_kind(t), t, pass_ms, audio_ms)
         last_ko_emitted = t
-        return True
+        k_tok = eng.token_prefix_for_text(ko_toks, t)
+        committed_ko_toks.extend(ko_toks[:k_tok])
 
     cursor = 0
     chunk_n = int(SR * CHUNK_S)
@@ -345,107 +371,87 @@ def main():
         audio = np.concatenate([audio, chunk]) if len(audio) > 0 else chunk
         audio_ms = int(round(len(audio) / SR * 1000))
 
-        want_ko_now = (
-            (len(prev_en_sents) > len(committed_en_sents) and prev_en_sents[len(committed_en_sents)].endswith((".", "?", "!")))
-            or len(audio) >= int(NEAR_LIMIT_S * SR)
-            or stale >= 1
-        )
-        en_text, en_toks, ko_new_text, ko_new_toks, en_ms, total_ms = eng.decode_pass(
+        en_text, en_toks, prompt_embeds, en_ms, t0 = eng.encode_and_decode_en(
             audio,
             prev_en_toks,
             forced_en_prefix=locked_en_toks if args.prefix_lock else None,
-            decode_ko=want_ko_now,
-            forced_ko_tokens=committed_ko_toks,
         )
         passes += 1
-        en_sents = split_sentences(en_text)
+        en_clauses = split_clauses(en_text, flush_comma=args.flush_comma, min_comma_words=args.min_comma_words)
 
-        # Qwen3-ASR official rollback: advance hard-locked EN prefix after warm-up chunks
         if args.prefix_lock:
             en_body = eng.strip_nl_from_en_tokens(en_toks)
             if passes >= args.unfixed_chunks and len(en_body) > len(locked_en_toks) + args.unfixed_tokens:
-                # Cap per-step lock advance to avoid ever locking a burst hallucination
                 raw_cut = min(len(en_body) - args.unfixed_tokens, len(locked_en_toks) + 14)
                 clean_cut = eng.word_boundary_cut(en_body, len(locked_en_toks), raw_cut)
                 if clean_cut > len(locked_en_toks):
                     locked_en_toks = en_body[:clean_cut]
 
-        # Check how many new EN sentences are finished and stable across 2 consecutive passes
+        # Check how many new EN clauses (sentence-end `.?!` or comma `,;:`) are ready to commit + translate
+        locked_text_now = eng.decode_tokens(locked_en_toks) if args.prefix_lock else ""
         new_commit = 0
-        start_i = len(committed_en_sents)
-        for idx in range(start_i, len(en_sents)):
-            s = en_sents[idx]
-            if not s or s[-1] not in ".?!":
+        start_i = len(committed_en_clauses)
+        for idx in range(start_i, len(en_clauses)):
+            s = en_clauses[idx]
+            if not is_clause_end(s, flush_comma=args.flush_comma):
                 break
-            stable = idx < len(prev_en_sents) and prev_en_sents[idx] == s
-            buried = len(en_sents) - idx >= 2
-            if stable or buried:
+            prefix_up_to = " ".join(en_clauses[: idx + 1]).strip()
+            in_locked = args.prefix_lock and locked_text_now.startswith(prefix_up_to)
+            stable = idx < len(prev_en_clauses) and prev_en_clauses[idx] == s
+            buried = len(en_clauses) - idx >= 2
+            if in_locked or stable or buried:
                 new_commit = idx - start_i + 1
             else:
                 break
 
         if new_commit > 0:
-            if not want_ko_now:
-                en_text, en_toks, ko_new_text, ko_new_toks, en_ms, total_ms = eng.decode_pass(
-                    audio,
-                    en_toks,
-                    forced_en_prefix=locked_en_toks if args.prefix_lock else None,
-                    decode_ko=True,
-                    forced_ko_tokens=committed_ko_toks,
-                )
-            commit_en = " ".join(en_sents[start_i : start_i + new_commit])
+            commit_en = " ".join(en_clauses[start_i : start_i + new_commit])
             record("en", locked_kind(commit_en), commit_en, en_ms, audio_ms)
-            committed_en_sents.extend(en_sents[start_i : start_i + new_commit])
+            committed_en_clauses.extend(en_clauses[start_i : start_i + new_commit])
             if args.prefix_lock:
                 en_body = eng.strip_nl_from_en_tokens(en_toks)
-                k_en = eng.token_prefix_for_text(en_body, " ".join(committed_en_sents))
+                k_en = eng.token_prefix_for_text(en_body, " ".join(committed_en_clauses))
                 if k_en > len(locked_en_toks):
                     locked_en_toks = en_body[:k_en]
             shown_en = ""
 
-            ko_sents = split_sentences(ko_new_text)
-            done_ko = [s for s in ko_sents[:new_commit] if s and s[-1] in ".?!。？！"]
-            if not done_ko and ko_sents:
-                if len(committed_en_sents) == len(en_sents):
-                    done_ko = [ko_sents[0]]
-                elif ko_sents[0][-1] in ".?!。？！":
-                    done_ko = [ko_sents[0]]
-            if done_ko:
-                ko_emit = " ".join(done_ko)
-                if emit_ko_dedup(ko_emit, total_ms, audio_ms):
-                    k_tok = eng.token_prefix_for_text(ko_new_toks, ko_emit)
-                    committed_ko_toks.extend(ko_new_toks[:k_tok])
+            # Translate EXACTLY up to the committed EN clause(s), reusing prompt_embeds!
+            en_prefix_str = " ".join(committed_en_clauses).strip()
+            is_comma = commit_en[-1] in ",;:"
+            ko_new_text, ko_new_toks, total_ms = eng.decode_ko_for_prefix(
+                prompt_embeds, en_prefix_str, forced_ko_tokens=committed_ko_toks, t0=t0
+            )
+            emit_ko_dedup(ko_new_text, ko_new_toks, total_ms, audio_ms, is_comma=is_comma)
             stale = 0
-            if len(audio) >= int(NEAR_LIMIT_S * SR) and len(committed_en_sents) == len(en_sents):
+            mx.clear_cache()
+            # Only reset utterance on a real sentence boundary (not mid-sentence comma!)
+            if (not is_comma) and len(audio) >= int(NEAR_LIMIT_S * SR) and len(committed_en_clauses) == len(en_clauses):
                 reset_utt()
                 continue
         else:
-            if passes > 1 and en_text == " ".join(prev_en_sents):
+            if passes > 1 and en_text == " ".join(prev_en_clauses):
                 stale += 1
             else:
                 stale = 0
 
         if passes > 1 and (stale >= 2 or len(audio) >= int(LONGEST_S * SR)):
-            rem_en = " ".join(en_sents[len(committed_en_sents):]).strip()
+            rem_en = " ".join(en_clauses[len(committed_en_clauses):]).strip()
             if rem_en or (not committed_ko_toks and en_text):
-                if not want_ko_now:
-                    _, _, ko_new_text, _, en_ms, total_ms = eng.decode_pass(
-                        audio,
-                        en_toks,
-                        forced_en_prefix=locked_en_toks if args.prefix_lock else None,
-                        decode_ko=True,
-                        forced_ko_tokens=committed_ko_toks,
-                    )
                 if rem_en:
                     record("en", locked_kind(rem_en), rem_en, en_ms, audio_ms)
-                if ko_new_text.strip():
-                    emit_ko_dedup(ko_new_text.strip(), total_ms, audio_ms)
+                    committed_en_clauses.append(rem_en)
+                en_prefix_str = " ".join(committed_en_clauses).strip() or en_text
+                ko_new_text, ko_new_toks, total_ms = eng.decode_ko_for_prefix(
+                    prompt_embeds, en_prefix_str, forced_ko_tokens=committed_ko_toks, t0=t0
+                )
+                emit_ko_dedup(ko_new_text, ko_new_toks, total_ms, audio_ms, is_comma=False)
+            mx.clear_cache()
             reset_utt()
             continue
 
         if args.prefix_lock:
             locked_text = eng.decode_tokens(locked_en_toks)
-            comm_prefix = " ".join(committed_en_sents).strip()
+            comm_prefix = " ".join(committed_en_clauses).strip()
             if comm_prefix and locked_text.startswith(comm_prefix):
                 rem_en_partial = locked_text[len(comm_prefix) :].strip()
             elif not comm_prefix:
@@ -456,30 +462,33 @@ def main():
                 shown_en = rem_en_partial
                 record("en", "partial", rem_en_partial, en_ms, audio_ms)
         else:
-            rem_en_partial = " ".join(en_sents[len(committed_en_sents):]).strip()
+            rem_en_partial = " ".join(en_clauses[len(committed_en_clauses):]).strip()
             if rem_en_partial != shown_en:
                 shown_en = rem_en_partial
                 if rem_en_partial:
                     record("en", "partial", rem_en_partial, en_ms, audio_ms)
 
+        mx.clear_cache()
         prev_en_toks = en_toks
-        prev_en_sents = en_sents
+        prev_en_clauses = en_clauses
 
     if len(audio) >= SR // 4:
-        en_text, _, ko_new_text, _, en_ms, total_ms = eng.decode_pass(
-            audio,
-            prev_en_toks,
-            forced_en_prefix=locked_en_toks if args.prefix_lock else None,
-            decode_ko=True,
-            forced_ko_tokens=committed_ko_toks,
+        en_text, _, prompt_embeds, en_ms, t0 = eng.encode_and_decode_en(
+            audio, prev_en_toks, forced_en_prefix=locked_en_toks if args.prefix_lock else None
         )
-        en_sents = split_sentences(en_text)
-        rem_en = " ".join(en_sents[len(committed_en_sents):]).strip()
+        en_clauses = split_clauses(en_text, flush_comma=args.flush_comma, min_comma_words=args.min_comma_words)
+        rem_en = " ".join(en_clauses[len(committed_en_clauses):]).strip()
         audio_ms = int(round(len(audio) / SR * 1000))
         if rem_en:
             record("en", locked_kind(rem_en), rem_en, en_ms, audio_ms)
-        if ko_new_text.strip():
-            emit_ko_dedup(ko_new_text.strip(), total_ms, audio_ms)
+            committed_en_clauses.append(rem_en)
+        en_prefix_str = " ".join(committed_en_clauses).strip() or en_text
+        if en_prefix_str:
+            ko_new_text, ko_new_toks, total_ms = eng.decode_ko_for_prefix(
+                prompt_embeds, en_prefix_str, forced_ko_tokens=committed_ko_toks, t0=t0
+            )
+            emit_ko_dedup(ko_new_text, ko_new_toks, total_ms, audio_ms, is_comma=False)
+        mx.clear_cache()
 
     out = {
         "model_id": args.model_id,
