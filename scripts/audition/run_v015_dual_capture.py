@@ -295,6 +295,7 @@ def main():
     ap.add_argument("--prefix-lock", action="store_true")
     ap.add_argument("--unfixed-chunks", type=int, default=2)
     ap.add_argument("--unfixed-tokens", type=int, default=5)
+    ap.add_argument("--display-unfixed-tokens", type=int, default=None, help="If set, display live partial up to en_body[:-N] while keeping model prefix-lock at --unfixed-tokens")
     ap.add_argument("--strip-partial-period", action="store_true", help="Strip unconfirmed trailing periods from partials and avoid locking trailing periods near the tail")
     ap.add_argument("--flush-comma", action="store_true", help="Flush KO on locked comma clauses (>= min-comma-words)")
     ap.add_argument("--min-comma-words", type=int, default=5)
@@ -407,6 +408,17 @@ def main():
         passes += 1
         en_clauses = split_clauses(en_text, flush_comma=args.flush_comma, min_comma_words=args.min_comma_words)
 
+        # Silence-echo guard: during a pause after a committed sentence, a forced prefix ending in `.?!`
+        # can echo the last committed clause verbatim or as a prefix; suppress the echo so stale_limit resets cleanly.
+        if committed_en_clauses and len(en_clauses) > len(committed_en_clauses):
+            norm_cl = lambda c: re.sub(r"[^a-z0-9가-힣\s]", "", c.lower()).strip()
+            last_c = norm_cl(committed_en_clauses[-1])
+            nxt_c = norm_cl(en_clauses[len(committed_en_clauses)])
+            if last_c and nxt_c and (nxt_c == last_c or (len(nxt_c.split()) >= 2 and last_c.startswith(nxt_c))):
+                en_clauses = list(committed_en_clauses)
+                en_text = " ".join(en_clauses).strip()
+                en_toks = list(locked_en_toks)
+
         if args.prefix_lock:
             en_body = eng.strip_nl_from_en_tokens(en_toks)
             if passes >= args.unfixed_chunks and len(en_body) > len(locked_en_toks) + args.unfixed_tokens:
@@ -497,7 +509,7 @@ def main():
             reset_utt()
             continue
 
-        if args.prefix_lock:
+        if args.prefix_lock and args.display_unfixed_tokens is None:
             locked_text = eng.decode_tokens(locked_en_toks)
             comm_prefix = " ".join(committed_en_clauses).strip()
             if comm_prefix and locked_text.startswith(comm_prefix):
@@ -509,6 +521,26 @@ def main():
             if args.strip_partial_period and rem_en_partial:
                 rem_en_partial = re.sub(r"[.。…]+$", "", rem_en_partial).strip()
             if rem_en_partial and (not shown_en or (len(rem_en_partial) > len(shown_en) and rem_en_partial.startswith(shown_en))):
+                shown_en = rem_en_partial
+                record("en", "partial", rem_en_partial, en_ms, audio_ms)
+        elif args.prefix_lock:
+            en_body = eng.strip_nl_from_en_tokens(en_toks)
+            if args.display_unfixed_tokens <= 0:
+                disp_cut = len(en_body)
+            else:
+                raw_d = max(len(locked_en_toks), len(en_body) - args.display_unfixed_tokens)
+                disp_cut = eng.word_boundary_cut(en_body, len(locked_en_toks), raw_d)
+            disp_text = eng.decode_tokens(en_body[:disp_cut])
+            comm_prefix = " ".join(committed_en_clauses).strip()
+            if comm_prefix and disp_text.startswith(comm_prefix):
+                rem_en_partial = disp_text[len(comm_prefix) :].strip()
+            elif not comm_prefix:
+                rem_en_partial = disp_text
+            else:
+                rem_en_partial = ""
+            if args.strip_partial_period and rem_en_partial:
+                rem_en_partial = re.sub(r"[.。…]+$", "", rem_en_partial).strip()
+            if rem_en_partial and rem_en_partial != shown_en:
                 shown_en = rem_en_partial
                 record("en", "partial", rem_en_partial, en_ms, audio_ms)
         else:
