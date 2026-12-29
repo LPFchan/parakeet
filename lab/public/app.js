@@ -6,7 +6,7 @@
   const STORAGE_KEY = "parakeet-lab:state:v1";
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const css = getComputedStyle(document.documentElement);
-  const spring = css.getPropertyValue("--spring");
+  const spring = css.getPropertyValue("--spring").trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
   const state = {
@@ -213,7 +213,13 @@
     inner.innerHTML = `${esc(s.locked)}${s.locked && s.partial ? " " : ""}<span class="cap-partial">${partial}</span>`;
     const grown = inner.offsetHeight - before;
     if (grown > 0 && before > 0 && !els.video.paused && !reducedMotion.matches) {
-      inner.animate([{ transform: `translateY(${grown}px)` }, { transform: "none" }], { duration: 400, easing: spring });
+      try {
+        inner.animate([{ transform: `translateY(${grown}px)` }, { transform: "none" }], { duration: 400, easing: spring });
+      } catch {
+        try {
+          inner.animate([{ transform: `translateY(${grown}px)` }, { transform: "none" }], { duration: 320, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+        } catch {}
+      }
     }
   }
 
@@ -915,9 +921,26 @@
 
   // ---------- transport ----------
 
+  let pendingSeekSec = null;
+
+  function applyPendingSeek() {
+    if (pendingSeekSec == null || els.video.readyState < 1) return;
+    const target = pendingSeekSec;
+    pendingSeekSec = null;
+    try { els.video.currentTime = target; } catch {}
+  }
+
   function seekTo(ms) {
     state.currentMs = clamp(ms, 0, state.durationMs);
-    if (Math.abs(els.video.currentTime * 1000 - state.currentMs) > 15) els.video.currentTime = state.currentMs / 1000;
+    const sec = state.currentMs / 1000;
+    if (els.video.readyState < 1) {
+      pendingSeekSec = sec;
+    } else {
+      pendingSeekSec = null;
+      if (Math.abs(els.video.currentTime * 1000 - state.currentMs) > 15) {
+        try { els.video.currentTime = sec; } catch {}
+      }
+    }
     updateStage();
     scheduleSave();
   }
@@ -933,8 +956,14 @@
   }
 
   function togglePlay() {
-    if (els.video.paused) els.video.play().catch(() => {});
-    else els.video.pause();
+    if (els.video.paused) {
+      const p = els.video.play();
+      if (p && typeof p.then === "function") p.then(syncPlayButton, syncPlayButton);
+      else syncPlayButton();
+    } else {
+      els.video.pause();
+      syncPlayButton();
+    }
   }
 
   function startScrub(e) {
@@ -947,10 +976,16 @@
       window.removeEventListener("pointermove", seek);
       window.removeEventListener("pointerup", stop);
       window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("touchend", stop);
+      window.removeEventListener("touchcancel", stop);
+      window.removeEventListener("blur", stop);
     };
     window.addEventListener("pointermove", seek);
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", stop);
+    window.addEventListener("touchend", stop, { passive: true });
+    window.addEventListener("touchcancel", stop, { passive: true });
+    window.addEventListener("blur", stop);
   }
 
   function jumpFlicker(dir) {
@@ -978,14 +1013,41 @@
     els.scroll.scrollLeft = 0;
   }
 
-  function tick() {
-    if (!els.video.paused && !state.scrubbing) {
-      state.currentMs = Math.round(els.video.currentTime * 1000);
-      updateStage();
-      const now = performance.now();
-      if (now - lastSavedPlayAt > 1500) { lastSavedPlayAt = now; saveStateNow(); }
+  let lastPausedUi = null;
+  function syncPlayButton() {
+    const paused = els.video.paused;
+    if (paused === lastPausedUi) return;
+    lastPausedUi = paused;
+    $("icon-play").toggleAttribute("hidden", !paused);
+    $("icon-pause").toggleAttribute("hidden", paused);
+    $("btn-play").title = paused ? "Play (Space)" : "Pause (Space)";
+    $("btn-play").setAttribute("aria-label", paused ? "Play" : "Pause");
+  }
+
+  function syncFromVideo() {
+    syncPlayButton();
+    if (pendingSeekSec != null) {
+      if (els.video.readyState >= 1) applyPendingSeek();
+      return;
     }
+    if (!els.video.paused && !state.scrubbing) {
+      const nextMs = Math.round(els.video.currentTime * 1000);
+      if (Number.isFinite(nextMs)) {
+        state.currentMs = clamp(nextMs, 0, state.durationMs);
+        updateStage();
+        const now = performance.now();
+        if (now - lastSavedPlayAt > 1500) { lastSavedPlayAt = now; saveStateNow(); }
+      }
+    }
+  }
+
+  function tick() {
     requestAnimationFrame(tick);
+    try {
+      syncFromVideo();
+    } catch (err) {
+      console.error("[parakeet-lab] tick error:", err);
+    }
   }
 
   function toggleDetails() {
@@ -1094,15 +1156,23 @@
       });
     }
 
-    const playState = () => {
-      const paused = els.video.paused;
-      $("icon-play").toggleAttribute("hidden", !paused);
-      $("icon-pause").toggleAttribute("hidden", paused);
-      $("btn-play").title = paused ? "Play (Space)" : "Pause (Space)";
-      $("btn-play").setAttribute("aria-label", paused ? "Play" : "Pause");
+    const onPlay = () => {
+      state.scrubbing = false;
+      syncPlayButton();
     };
-    els.video.addEventListener("play", playState);
-    els.video.addEventListener("pause", () => { playState(); saveStateNow(); });
+    const onPause = () => {
+      syncPlayButton();
+      saveStateNow();
+    };
+    els.video.addEventListener("loadedmetadata", applyPendingSeek);
+    els.video.addEventListener("canplay", applyPendingSeek);
+    els.video.addEventListener("play", onPlay);
+    els.video.addEventListener("playing", onPlay);
+    els.video.addEventListener("pause", onPause);
+    els.video.addEventListener("ended", onPause);
+    els.video.addEventListener("timeupdate", () => {
+      try { syncFromVideo(); } catch (err) { console.error("[parakeet-lab] timeupdate error:", err); }
+    });
     window.addEventListener("pagehide", saveStateNow);
     window.addEventListener("beforeunload", saveStateNow);
     els.video.addEventListener("click", () => {
