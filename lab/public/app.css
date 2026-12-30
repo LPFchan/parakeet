@@ -2,9 +2,13 @@
 .shell{--row:76px;--clip-y:12px;--clip-h:30px;--ruler:26px;--wave:44px;--heads:264px;display:flex;flex-direction:column;height:100dvh}
 .topbar,.transport{display:flex;align-items:center;flex:none;height:52px;padding:0 var(--s-24)}
 .topbar{justify-content:space-between;gap:var(--s-16)}
-.top-left{display:flex;align-items:baseline;gap:var(--s-10);min-width:0}
+.top-left{display:flex;align-items:center;gap:var(--s-6);min-width:0}
 .top-left h1{margin:0;font-size:var(--t-lg);font-weight:600;white-space:nowrap}
-.clip-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted)}
+.clip-btn{display:inline-flex;align-items:center;gap:var(--s-4);min-width:0;height:var(--h-sm);padding:0 var(--s-8);color:var(--text-muted);background:none;border:0;border-radius:var(--r-md);cursor:pointer;transition:background-color .14s,color .14s}
+.clip-btn:hover:not(:disabled),.clip-btn:focus-visible{color:var(--text);background:var(--hover)}
+.clip-btn:disabled{cursor:default;padding-left:var(--s-4)}
+.clip-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.clip-chev{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;color:var(--text-meta)}
 .top-right{display:flex;align-items:center;gap:var(--s-12);flex:none}
 .top-icons{display:flex;gap:var(--s-4);margin-right:calc(var(--s-6)*-1)}
 
@@ -144,6 +148,7 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;background:var(--text
 [data-tracks=many] .th-name{font-size:var(--t-sm)}
 
 .menu{position:fixed;inset:auto;width:260px;margin:0;padding:var(--s-6);color:var(--text);background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow)}
+.menu.wide{width:max-content;min-width:260px;max-width:min(380px,calc(100vw - 16px))}
 .menu button{display:flex;align-items:center;gap:var(--s-8);width:100%;height:30px;padding:0 var(--s-8);text-align:left;background:none;border:0;border-radius:var(--r-sm);cursor:pointer}
 .menu button:hover,.menu button:focus-visible{background:var(--line);outline:0}
 .menu button:disabled{color:var(--text-meta);background:none;cursor:default}

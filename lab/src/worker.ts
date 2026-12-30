@@ -154,12 +154,24 @@ export default {
       );
     }
 
-    if (path === "/media/skydive-clip.mp4") {
-      return serveR2(env.MEDIA, "media/skydive-clip.mp4", request, "video/mp4", "private, max-age=3600");
+    const mediaMatch = /^\/media\/([a-z0-9._-]+\.mp4)$/.exec(path);
+    if (mediaMatch) {
+      return serveR2(env.MEDIA, `media/${mediaMatch[1]}`, request, "video/mp4", "private, max-age=3600");
     }
 
     if (path === "/api/waveform") {
       return serveR2(env.MEDIA, "data/waveform.json", request, "application/json", "private, max-age=3600");
+    }
+
+    const waveMatch = /^\/api\/waveform\/([a-z0-9._-]+)$/.exec(path);
+    if (waveMatch) {
+      return serveR2(
+        env.MEDIA,
+        `data/waveforms/${waveMatch[1]}.json`,
+        request,
+        "application/json",
+        "private, max-age=3600"
+      );
     }
 
     const assetRes = await env.ASSETS.fetch(request);

@@ -13,6 +13,9 @@
 
   const state = {
     manifest: null,
+    clips: [],
+    clipId: null,
+    clipCache: new Map(), // clipId -> { waveform, traces: Map }
     waveform: null,
     traces: new Map(), // model_id -> processed trace
     model: { a: null, b: null },
@@ -36,8 +39,10 @@
     ruler: $("ruler-canvas"), wave: $("wave-canvas"), tracks: $("tl-tracks"), playhead: $("playhead"),
   };
 
+  const currentClip = () => state.clips.find((c) => c.id === state.clipId) || state.clips[0];
+  const currentModels = () => currentClip()?.models || [];
   const focusedTrace = () => state.traces.get(state.model[state.focus]);
-  const modelInfo = (id) => state.manifest.models.find((m) => m.id === id);
+  const modelInfo = (id) => currentModels().find((m) => m.id === id);
   const slotsShown = () => (state.compare === "ab" ? ["a", "b"] : ["a"]);
   const slotOf = (id) => slotsShown().find((s) => state.model[s] === id);
   const tracksShown = () => [...slotsShown().map((s) => state.model[s]), ...(state.compare === "ab" ? state.extra : [])];
@@ -515,6 +520,7 @@
     saveTimer = 0;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        clip: state.clipId,
         a: state.model.a,
         b: state.model.b,
         extra: state.extra,
@@ -610,12 +616,13 @@
 
     function buildScroller() {
       if (!state.manifest) return;
-      const n = state.manifest.models.length;
+      const n = currentModels().length;
+      scroller.dataset.count = String(n);
       scroller.innerHTML = `${`<div class="wheel-stop"></div>`.repeat(n)}<div class="wheel-tail"></div>`;
     }
 
     function buildItems() {
-      const models = state.manifest.models;
+      const models = currentModels();
       drum.innerHTML = models.map((m, i) => {
         const otherSlot = state.compare === "ab" && slotOf(m.id) && slotOf(m.id) !== slot ? slotOf(m.id) : null;
         return `<div class="wheel-item" data-idx="${i}" data-id="${m.id}">
@@ -642,8 +649,9 @@
 
     function syncPosition() {
       if (!state.manifest || open || dragging) return;
-      if (!scroller.childElementCount) buildScroller();
-      const curIdx = Math.max(0, state.manifest.models.findIndex((m) => m.id === state.model[slot]));
+      const models = currentModels();
+      if (scroller.dataset.count !== String(models.length)) buildScroller();
+      const curIdx = Math.max(0, models.findIndex((m) => m.id === state.model[slot]));
       const targetTop = curIdx * ROW_STEP;
       syncedTop = targetTop;
       pos = curIdx;
@@ -874,22 +882,36 @@
 
   let menuKey = null, menuClosedAt = 0;
 
-  // key: the track whose model is being chosen, or "tracks" to add and remove tracks.
+  // key: the track whose model is being chosen, "tracks" to add/remove tracks, or "clip" to switch video slice.
   function openMenu(key, anchor) {
     if (menuKey === key && performance.now() - menuClosedAt < 250) return; // this click just dismissed it
     menuKey = key;
+    els.menu.classList.toggle("wide", key === "clip");
     fillMenu();
     const r = anchor.getBoundingClientRect();
     els.menu.showPopover();
-    els.menu.style.left = `${r.left}px`;
-    els.menu.style.top = `${Math.max(8, r.top - els.menu.offsetHeight - 6)}px`;
+    const left = clamp(r.left, 8, Math.max(8, window.innerWidth - els.menu.offsetWidth - 8));
+    els.menu.style.left = `${left}px`;
+    const top = key === "clip"
+      ? r.bottom + 6
+      : Math.max(8, r.top - els.menu.offsetHeight - 6);
+    els.menu.style.top = `${top}px`;
     (els.menu.querySelector("[aria-checked=true]:enabled") || els.menu.querySelector("button:enabled")).focus();
   }
 
   function fillMenu() {
+    if (menuKey === "clip") {
+      els.menu.innerHTML = state.clips.map((c) => {
+        const on = c.id === state.clipId;
+        return `<button role="menuitemradio" data-clip="${c.id}" aria-checked="${on}">
+          <svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg><span>${esc(c.title)}</span><kbd>${c.models.length}</kbd>
+        </button>`;
+      }).join("");
+      return;
+    }
     const adding = menuKey === "tracks";
     const chosen = adding ? tracksShown() : [state.model[menuKey] ?? menuKey];
-    els.menu.innerHTML = state.manifest.models.map((m, i) => {
+    els.menu.innerHTML = currentModels().map((m, i) => {
       const slot = adding && slotOf(m.id), on = chosen.includes(m.id);
       return `<button role="menuitem${adding ? "checkbox" : "radio"}" data-pick="${m.id}" aria-checked="${on}" ${slot ? "disabled" : ""}>
         <svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg><span>${nameHtml(m.id)}</span>${adding ? "" : `<kbd>${i + 1}</kbd>`}
@@ -905,7 +927,10 @@
     state.compare = mode;
     state.focus = "a";
     state.extra = state.extra.filter((id) => id !== state.model.a && id !== state.model.b);
-    if (state.model.b === state.model.a) state.model.b = state.manifest.models.find((m) => m.id !== state.model.a).id;
+    const models = currentModels();
+    if (state.model.b === state.model.a && models.length > 1) {
+      state.model.b = models.find((m) => m.id !== state.model.a).id;
+    }
     els.shell.dataset.compare = mode;
     press("compare", mode);
     refreshSelection();
@@ -1134,12 +1159,21 @@
       attachSlotWheel(cmp, { slot: cmp.dataset.slot });
     }
     click("btn-tracks", (e) => openMenu("tracks", e.currentTarget));
+    click("clip-meta", (e) => {
+      if (state.clips.length > 1) openMenu("clip", e.currentTarget);
+    });
     els.menu.addEventListener("beforetoggle", (e) => {
       if (e.newState !== "closed") return;
       menuClosedAt = performance.now();
       document.activeElement.blur(); // hand the keyboard back to the transport
     });
     els.menu.addEventListener("click", (e) => {
+      const clipId = e.target.closest("[data-clip]")?.dataset.clip;
+      if (clipId) {
+        els.menu.hidePopover();
+        if (clipId !== state.clipId) switchClip(clipId);
+        return;
+      }
       const id = e.target.closest("[data-pick]")?.dataset.pick;
       if (!id) return;
       if (menuKey !== "tracks") {
@@ -1232,7 +1266,7 @@
         "[": () => jumpFlicker(-1), "]": () => jumpFlicker(1), z: fitZoom, i: toggleDetails,
       }[key];
       if (!run) {
-        const m = /^[1-9]$/.test(key) && state.manifest.models[key - 1];
+        const m = /^[1-9]$/.test(key) && currentModels()[key - 1];
         if (m) setModel(state.focus, m.id);
         return;
       }
@@ -1250,28 +1284,116 @@
     return r.json();
   }
 
+  async function fetchClipData(clip) {
+    if (state.clipCache.has(clip.id)) return state.clipCache.get(clip.id);
+    const [waveform, rawTraces] = await Promise.all([
+      getJson(clip.waveform),
+      Promise.all(clip.models.map((m) => getJson(`/api/trace/${encodeURIComponent(m.trace || m.id)}`))),
+    ]);
+    const traces = new Map();
+    clip.models.forEach((m, i) => traces.set(m.id, processTrace(rawTraces[i])));
+    const bundle = { waveform, traces };
+    state.clipCache.set(clip.id, bundle);
+    return bundle;
+  }
+
+  function applyClipModels(clip, preferredA, preferredB, preferredExtra = []) {
+    const known = (id) => (id && state.traces.has(id) ? id : null);
+    const ids = clip.models.map((m) => m.id);
+    const fallbackA = ids.includes("qwen3-asr-0.6b-v015e-32bkd") ? "qwen3-asr-0.6b-v015e-32bkd" : ids[0];
+    const fallbackB = ids.includes("qwen3-asr-0.6b-v015f-loanword")
+      ? "qwen3-asr-0.6b-v015f-loanword"
+      : (ids[4] || ids[1] || ids[0]);
+    state.model.a = known(preferredA) || fallbackA;
+    state.model.b = known(preferredB) || (fallbackB !== state.model.a ? fallbackB : ids.find((x) => x !== state.model.a) || state.model.a);
+    state.extra = [...new Set(preferredExtra.map(known).filter((id) => id && id !== state.model.a && id !== state.model.b))];
+  }
+
+  async function switchClip(clipId) {
+    const clip = state.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    els.video.pause();
+    syncPlayButton();
+    $("clip-title").textContent = "Loading…";
+    const prevA = state.model.a, prevB = state.model.b, prevExtra = state.extra;
+    const bundle = await fetchClipData(clip);
+    state.clipId = clip.id;
+    state.waveform = bundle.waveform;
+    state.traces = bundle.traces;
+    state.durationMs = clip.duration_ms || 180000;
+    for (const trace of state.traces.values()) trace.pool = flickersFor(trace);
+    applyClipModels(clip, prevA, prevB, prevExtra);
+
+    const targetMedia = new URL(clip.media, location.href).href;
+    if (els.video.currentSrc !== targetMedia && els.video.src !== targetMedia) {
+      pendingSeekSec = null;
+      const rate = els.video.playbackRate || 1;
+      els.video.src = clip.media;
+      els.video.load();
+      els.video.playbackRate = rate;
+    }
+    state.currentMs = 0;
+    els.scroll.scrollLeft = 0;
+    $("clip-title").textContent = clip.title;
+    $("duration").textContent = fmtTime(state.durationMs);
+
+    const u = new URL(location.href);
+    u.searchParams.set("clip", clip.id);
+    u.searchParams.delete("t");
+    history.replaceState(null, "", u);
+
+    refreshSelection();
+    saveStateNow();
+  }
+
   async function init() {
     getJson("/api/me").then((me) => {
       if (me?.name) $("sign-out").title = `Sign out ${me.name}`;
     }).catch(() => {});
 
-    const [manifest, waveform] = await Promise.all([getJson("/api/manifest"), getJson("/api/waveform")]);
-    state.durationMs = manifest.duration_ms || 180000;
-    const traces = await Promise.all(manifest.models.map((m) => getJson(`/api/trace/${encodeURIComponent(m.id)}`)));
-    manifest.models.forEach((m, i) => state.traces.set(m.id, processTrace(traces[i])));
+    const manifest = await getJson("/api/manifest");
     state.manifest = manifest;
-    state.waveform = waveform;
-    $("clip-meta").textContent = manifest.clip_title;
-    $("duration").textContent = fmtTime(state.durationMs);
+    state.clips = Array.isArray(manifest.clips) && manifest.clips.length
+      ? manifest.clips
+      : [{
+          id: "default",
+          title: manifest.clip_title,
+          media: "/media/skydive-clip.mp4",
+          waveform: "/api/waveform",
+          duration_ms: manifest.duration_ms || 180000,
+          models: manifest.models || [],
+        }];
 
     const q = new URLSearchParams(location.search);
     const saved = loadSavedState();
-    const known = (id) => (id && state.traces.has(id) ? id : null);
-    state.model.a = known(q.get("a")) || known(saved.a) || manifest.models[0].id;
-    state.model.b = known(q.get("b")) || known(saved.b) || (manifest.models[4] || manifest.models[1]).id;
-    if (Array.isArray(saved.extra)) {
-      state.extra = [...new Set(saved.extra.map(known).filter((id) => id && id !== state.model.a && id !== state.model.b))];
+    const pickClipId = (id) => (id && state.clips.some((c) => c.id === id) ? id : null);
+    const startClipId = pickClipId(q.get("clip")) || pickClipId(saved.clip) || state.clips[0].id;
+    const clip = state.clips.find((c) => c.id === startClipId) || state.clips[0];
+
+    const bundle = await fetchClipData(clip);
+    state.clipId = clip.id;
+    state.waveform = bundle.waveform;
+    state.traces = bundle.traces;
+    state.durationMs = clip.duration_ms || 180000;
+
+    const targetMedia = new URL(clip.media, location.href).href;
+    if (els.video.src !== targetMedia) {
+      els.video.src = clip.media;
     }
+
+    $("clip-title").textContent = clip.title;
+    if (state.clips.length > 1) {
+      $("clip-meta").disabled = false;
+      $("clip-chev").removeAttribute("hidden");
+    }
+    $("duration").textContent = fmtTime(state.durationMs);
+
+    applyClipModels(
+      clip,
+      q.get("a") || saved.a,
+      q.get("b") || saved.b,
+      Array.isArray(saved.extra) ? saved.extra : []
+    );
     const rawZoom = q.has("zoom") ? Number(q.get("zoom")) : Number(saved.pxPerSec);
     state.pxPerSec = clamp(rawZoom || 44, ZOOM_MIN, ZOOM_MAX);
     if (typeof saved.follow === "boolean") state.follow = saved.follow;
@@ -1305,7 +1427,7 @@
       refreshSelection();
     }
 
-    const t = q.has("t") ? Number(q.get("t")) : Number(saved.t);
+    const t = q.has("t") ? Number(q.get("t")) : (saved.clip === clip.id || !saved.clip ? Number(saved.t) : 0);
     if (t > 0) {
       seekTo(t);
       els.scroll.scrollLeft = (t / 1000) * state.pxPerSec - els.scroll.clientWidth * 0.25;
@@ -1315,6 +1437,6 @@
   }
 
   init().catch((err) => {
-    $("clip-meta").textContent = `Could not load: ${err.message}`;
+    $("clip-title").textContent = `Could not load: ${err.message}`;
   });
 })();

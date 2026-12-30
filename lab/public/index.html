@@ -4,15 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Parakeet Lab</title>
-  <link rel="stylesheet" href="/tokens.css?v=20261229b">
-  <link rel="stylesheet" href="/app.css?v=20261229b">
+  <link rel="stylesheet" href="/tokens.css?v=20261230a">
+  <link rel="stylesheet" href="/app.css?v=20261230a">
 </head>
 <body>
   <div class="shell details" id="shell" data-compare="single">
     <header class="topbar">
       <div class="top-left">
         <h1>Parakeet Lab</h1>
-        <span id="clip-meta" class="clip-meta" role="status">Loading…</span>
+        <button id="clip-meta" class="clip-btn" aria-haspopup="menu" disabled>
+          <span id="clip-title" class="clip-meta" role="status">Loading…</span>
+          <svg id="clip-chev" class="clip-chev" viewBox="0 0 24 24" hidden><path d="m7 15 5 5 5-5M7 9l5-5 5 5"/></svg>
+        </button>
       </div>
       <div class="top-right">
         <div class="seg" role="group" aria-label="Caption language">
@@ -147,6 +150,6 @@
 
   <div class="menu" id="menu" role="menu" popover></div>
 
-  <script src="/app.js?v=20261229b"></script>
+  <script src="/app.js?v=20261230b"></script>
 </body>
 </html>
